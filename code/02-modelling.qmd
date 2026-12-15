@@ -1,0 +1,2008 @@
+---
+title: "02-modelling"
+format: html
+---
+
+This notebook prepares the prenatal care OD flow dataset and examines associations between prenatal care visitation, travel distance, origin-, and destination- context. 
+
+The analysis includes exploratory data analysis, construction of a composite neighbourhood health vulnerability indicator, negative
+binomial regression modelling, model diagnostics, and supplementary analyses. It also generates the figures presented in the manuscript.
+
+Spatial autocorrelation is examined separately in `03-SAC.qmd`.
+
+# Libraries
+```{r}
+library(car)
+library(cNORM)
+library(corrplot)
+library(data.table)
+library(DHARMa)
+library(dplyr)
+library(factoextra)
+library(FactoMineR)
+library(fixest)
+library(FNN)
+library(forcats)
+library(ggplot2)
+library(ggspatial)
+library(glmmTMB)
+library(here)
+library(ineq)
+library(janitor)
+library(leaflet)
+library(lmtest)
+library(magick)
+library(maps)
+library(marginaleffects)
+library(Matrix)
+library(modelsummary)
+library(patchwork)
+library(performance)
+library(purrr)
+library(readxl)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(scales)
+library(sf)
+library(spatialreg)
+library(spdep)
+library(stats)
+library(stplanr)
+library(tidyr)
+library(tidyverse)
+library(units)
+```
+
+# Load the data
+
+Reading in the OD file:
+```{r}
+zip_od_vars <- read.csv(here("data-raw/final_data_11_7_2025.csv"))
+
+#aggregated by zip
+zip_od_vars_byZIP <- zip_od_vars |> group_by(MOTHER_RES_ZIP) |> 
+  slice(1)
+
+#the point zip sf
+zip_sf_points <- zip_od_vars |> 
+  st_as_sf(coords = c("ZIP_LONG", "ZIP_LAT"), crs = 4326) |> 
+  na.omit()
+
+#The polygon zip sf
+zip_sf_poly <- st_read(here("data/zips_fl_zcta"))
+
+#make a cat variable for urbanicity (from https://heal.nih.gov/files/CDEs/2023-07/ruca-codes-crf.docx)
+zip_od_vars <- zip_od_vars |>
+  mutate(urbanicity = case_when(`RUCA` <= 3~"0. Metrop",
+                                `RUCA` >= 4 & `RUCA` <= 6 ~"1. Microp",
+                                `RUCA` >= 7 & `RUCA` <= 9 ~"2. SmallT",
+                                `RUCA` == 10~"3. Rural"),
+         urbanicity = factor(urbanicity))
+```
+
+```{r}
+zip_obgyn_vars <- read.csv(here("data-raw/Obstetrics_Gynecology.csv")) 
+#source: https://data.cms.gov/provider-data/dataset/069d-826b#data-table , 2024 data
+
+zip_deprive_vars <- read.csv(here("data-raw/Florida_ZCTA.csv"))
+#source: https://www.atsdr.cdc.gov/place-health/php/svi/svi-data-documentation-download.html
+```
+
+Destination data:
+```{r}
+hospID_sf <- read.csv(here("data-raw/hospID_coordinates.csv")) |> 
+  st_as_sf(coords = c("Long", "Lat"),
+  crs = 4326)
+
+hospital_coords <- st_coordinates(hospID_sf)
+
+#updated the jittered coords
+hospID_sf <- hospID_sf |> st_drop_geometry() |> dplyr::select(FACILITY_NAME, FACILITY_CODE) |>
+  mutate(X = hospital_coords[,1], Y= hospital_coords[,2]) |> st_as_sf(coords = c("X","Y"))
+
+st_crs(hospID_sf) <- 4326
+```
+
+
+```{r}
+hosp_beds <- read_excel(
+  here("data-raw/new_obstetric_data_hospID_coords_9_10_2025.xlsx"), 
+       sheet = "hospID_coords copy3 - labels an") # NOTE: OB = 1 or 0 obs or not, BD = number of obs beds
+
+#creating a categorical variable for OBBD and OBHOS--> combining both, and creating 4 cats, based on tertile. 
+hosp_beds <- hosp_beds |>
+  mutate(OBBD_cat = case_when(
+    OBBD == 0 & OBHOS == 0 ~ "0. No OB Dep or Beds",
+    OBBD == 0 & OBHOS == 1 ~ "1. OB Dep but No Beds",
+    OBBD > 0 & OBBD <= 12 & OBHOS == 1 ~ "2. Below Median OB Beds",
+    OBBD > 12 & OBBD <= 23 & OBHOS == 1 ~ "3. Median to Q3 OB Beds OB Beds", 
+    OBBD > 23 & OBHOS == 1 ~ "4. Q3 and above OB Beds"),
+    OBBD_cat = factor(OBBD_cat))
+
+hosp_beds <- hosp_beds |>
+  mutate(OBBD_hos_type = case_when(
+    OBBD == 0 & OBHOS == 0 ~ "0. No OB Dep or Beds",
+    OBBD == 0 & OBHOS == 1 ~ "1. OB Dep but No Beds",
+    OBBD > 1 & OBHOS == 1 ~ "2. OB Dep with Beds"),
+    OBBD_hos_type = factor(OBBD_hos_type))
+
+zip_od_vars <- zip_od_vars |>
+  left_join(hosp_beds |> 
+              mutate(FACILITY_CODE = as.integer(FACILITY_CODE)) |> 
+              dplyr::select(FACILITY_CODE, OBBD_cat, OBBD, OBHOS, OBBD_hos_type),
+            by = "FACILITY_CODE") |> left_join(zip_obgyn_vars, by= c("MOTHER_RES_ZIP" = "zip_code"))
+```
+
+Load the estimated road network distance and travel time (by car) by shortest route:
+```{r}
+florida_od_time_distance <- readRDS(here("data-raw/florida_od_time_distance.rds"))
+```
+
+Summary of our flow variable, and distance:
+```{r}
+zip_od_vars$PRENAT_TOT_VISITS |> summary()
+```
+
+Note: The CODE MANUAL is here https://www.floridahealth.gov/statistics-and-data/data-and-statistics/publications-page.html "Birth Codebook, V-04-25" that is associated with this data.  Each OD pair is associated with a birth and is provided by the hospitals. 
+
+# Prepare the data
+
+Prepare the data: our postal code sfs, hospital sfs, and flows with vars:
+```{r}
+zip_sf_poly <- zip_sf_poly |> mutate(ZIP_CODE = as.character(ZIP_CODE)) 
+
+hospID_sf <-  hospID_sf |> mutate(FACILITY_CODE = as.character(FACILITY_CODE))  #FACILITY_CODE
+
+od_flow_data <- zip_od_vars |>
+  dplyr::select(
+    ZIP_CODE = MOTHER_RES_ZIP,
+    FACILITY_CODE,
+    flows = PRENAT_TOT_VISITS,
+    distance = distance..meters.,
+    #mode_copay_for_established_patient,
+    #mode_copay_for_new_patient,
+    mode_medicare_pricing_for_established_patient,
+    #mode_medicare_pricing_for_new_patient,
+    
+    X._hh_below_poverty, X._total_noveh,
+    X._food_insecurity, X._food_stamps, X._housing_insecurity,
+    X._lack_transportation, X._lack_se_support,
+    
+    X._cancer, 
+    X._teeth_lost, 
+    X._high_blood_pressure, X._depression,
+    X._heart_disease, X._stroke, X._obesity, X._diabetes,
+    X._asthma, X._pulmonary_disease,
+    
+    urbanicity, 
+    RUCA,
+    Rural,
+    
+    # NOTE, these are superceeded
+    hh_median_income,
+    X._cb_female_unins, 
+    X._cb_female_medicaid, X._cb_nonwhite_female_unins,
+    X._nonwhite_female_cb,
+    
+    OBBD_cat,
+    OBBD_hos_type,
+    OBBD,
+    OBHOS,
+    
+    Lat, Long, 
+    ZIP_LAT, ZIP_LONG
+    ) |>
+  filter(!is.na(flows), !is.na(distance)) |>
+  #filter(flows > 0) |> 
+  mutate(FACILITY_CODE = as.character(FACILITY_CODE),
+         ZIP_CODE = as.character(ZIP_CODE),
+         log_flows = log(flows),
+         log_distance = log(distance)) |>
+  mutate(across(starts_with("X._"), ~ as.numeric(.)),
+         hh_median_income = as.numeric(hh_median_income)) |>
+ drop_na() #DROPING DAs with NA health-needs + ealth-outcomes, just 37 zips resulting in ~500 trips (i.e., from 19307 to 19231 unique OD pairs)
+```
+
+Making sure the origin, destination and flow objects match:
+```{r}
+unique_origins <- unique(od_flow_data$ZIP_CODE)
+unique_dests <- unique(od_flow_data$FACILITY_CODE)
+
+zip_sf_poly <- zip_sf_poly |> filter(ZIP_CODE %in% unique_origins)
+hospID_sf <- hospID_sf |> filter(FACILITY_CODE %in% unique_dests)
+
+zip_sf_poly_attri <- zip_sf_poly |>  # your origin covariates
+      left_join(zip_od_vars |> mutate(MOTHER_RES_ZIP = as.character(MOTHER_RES_ZIP)), by=c("ZIP_CODE"="MOTHER_RES_ZIP"))|>
+      dplyr::select(ZIP_CODE, X._hh_below_poverty, X._total_noveh,
+    X._food_insecurity, X._food_stamps, X._housing_insecurity,
+    X._lack_transportation, X._lack_se_support, X._depression,
+    X._heart_disease, X._stroke, X._obesity, X._diabetes,
+    X._asthma, X._pulmonary_disease,
+    urbanicity, X._cb_female_medicaid, X._cb_nonwhite_female_unins,
+    X._nonwhite_female_cb, ZIP_LAT, ZIP_LONG) |> drop_na() 
+
+hospID_sf_attri <- hospID_sf |>
+  left_join(hosp_beds |> mutate(FACILITY_CODE=as.character(FACILITY_CODE)),
+            by = "FACILITY_CODE") |>
+  dplyr::select(FACILITY_CODE, #OBHOS, 
+         OBBD_cat) |>
+  mutate(OBBD_cat = as.factor(OBBD_cat))|> drop_na()
+```
+
+```{r}
+od_flow_data <- od_flow_data |> rename(origin_id = ZIP_CODE, dest_id = FACILITY_CODE)
+zip_sf_poly <- zip_sf_poly |> rename(origin_id = ZIP_CODE)
+hospID_sf <- hospID_sf |> rename(dest_id = FACILITY_CODE)
+```
+
+adding road network distance/tts (by car):
+```{r}
+od_flow_data <- od_flow_data |> left_join(florida_od_time_distance |> transmute(origin_id = as.character(origin_id), dest_id = as.character(dest_id), road_net_distance_km = distance_m/1000, travel_time_hr = travel_time_min/60), by=c("origin_id", "dest_id"))
+```
+
+
+## Loading/Importing ACS data
+
+```{r, eval=FALSE}
+options(tigris_use_cache = TRUE)
+census_api_key("XXXXX")
+#variable search
+v22 <- load_variables(2022, "acs5", cache = TRUE)
+
+fl_cb_ACS <- get_acs(
+  geography = "zcta",
+  year = 2022,
+  survey = "acs5",
+  geometry = FALSE,
+  variables = c(
+
+    # Total female population age 15-44
+    f15_17 = "B01001_030", #Total:!!Female:!!15 to 17 year
+    f18_19 = "B01001_031", #Total:!!Female:!!18 to 19 year
+    f20 = "B01001_032", #Estimate!!Total:!!Female:!!20 years Sex
+    f21 = "B01001_033",#Estimate!!Total:!!Female:!!21 years Sex
+    f22_24 = "B01001_034", #Estimate!!Total:!!Female:!!22 to 24 years Sex by Age
+    f25_29 = "B01001_035", #Estimate!!Total:!!Female:!!25 to 29 years Sex by Age
+    f30_34 = "B01001_036", #Estimate!!Total:!!Female:!!30 to 34 years Sex by Age
+    f35_39 = "B01001_037", #Estimate!!Total:!!Female:!!35 to 39 years Sex by Age
+    f40_44 = "B01001_038", #Estimate!!Total:!!Female:!!40 to 44 years Sex by Age
+
+    # Non-Hispanic White female population age 15-44
+    nhw_f15_17 = "B01001H_021", #Total:!!Female:!!15 to 17 years Sex by Age (White Alone, Not Hispanic or Latino)
+    nhw_f18_19 = "B01001H_022",
+    nhw_f20_24 = "B01001H_023",
+    nhw_f25_29 = "B01001H_024",
+    nhw_f30_34 = "B01001H_025",
+    nhw_f35_44 = "B01001H_026",
+
+    # Insurance variables
+    uninsured_cf19_25 = "B27001_039",   # Estimate!!Total:!!Female:!!19 to 25 years:!!No health insurance coverage
+    uninsured_cf26_34 = "B27001_042",   # Estimate!!Total:!!Female:!!26 to 34 years:!!No health insurance coverage
+    uninsured_cf35_44 = "B27001_045",   # Estimate!!Total:!!Female:!!35 to 44 years:!!No health insurance coverage
+
+    # medicaid variables
+    medicaid_cf19_64  = "C27007_017",   # Estimate!!Total:!!Female:!!19 to 64 years:!!With Medicaid/means-tested public coverage
+    no_medicaid_cf19_64 = "C27007_018", #Estimate!!Total:!!Female:!!19 to 64 years:!!No Medicaid/means-tested public coverage
+
+    # Median household income
+    med_income = "B19013_001" #Estimate!!Median household income in the past 12 months (in 2022 inflation-adjusted dollars)
+  )
+)
+
+# reshape
+fl_cb_ACS <- fl_cb_ACS %>%
+  select(GEOID, NAME, variable, estimate) %>%
+  pivot_wider(
+    names_from = variable,
+    values_from = estimate)
+
+# construct variables
+fl_cb_ACS <- fl_cb_ACS %>%
+  mutate(
+
+    # child-bearing women (15-44)
+    cb_women =
+      f15_17 + f18_19 + f20 + f21 +
+      f22_24 + f25_29 + f30_34 +
+      f35_39 + f40_44,
+
+    # NH white child-bearing women
+    nhw_cb_women =
+      nhw_f15_17 +
+      nhw_f18_19 +
+      nhw_f20_24 +
+      nhw_f25_29 +
+      nhw_f30_34 +
+      nhw_f35_44,
+
+    # percent non-white child-bearing women
+    pct_nonwhite_cb =
+      100 * (cb_women - nhw_cb_women) / cb_women,
+
+    # uninsured child-bearing women
+    uninsured_cb =
+      uninsured_cf19_25 +
+      uninsured_cf26_34 +
+      uninsured_cf35_44,
+
+    pct_uninsured_cb =
+      100 * uninsured_cb / cb_women,
+    
+    # medicaid, total adult women (19-64)
+    
+    pct_medicaid_cf19_64 = 
+      100 * medicaid_cf19_64 / (medicaid_cf19_64 + no_medicaid_cf19_64)
+
+  )
+# assuming your Florida ZIP shapefile is called fl_zip
+
+fl_cb_final <- zip_sf_poly_full %>%
+  left_join(fl_cb_ACS, by = c("ZIP_CODE"="GEOID")) %>%
+  st_transform(5070) %>%
+  mutate(
+    area_km2 = as.numeric(st_area(.)) / 1e6,
+    cb_density = cb_women / area_km2
+  )
+
+fl_cb_final <- fl_cb_final %>%
+  select(
+    ZIP_CODE,
+    cb_density,
+    cb_women,
+    pct_uninsured_cb,
+    pct_nonwhite_cb,
+    pct_medicaid_cf19_64,
+    med_income
+  )
+
+fl_cb_final |> summary()
+
+saveRDS(fl_cb_final, "fl_ACS_vars.rds")
+```
+
+Join to the dataset:
+```{r}
+fl_cb_final <- readRDS(here("data-raw/fl_ACS_vars.rds"))
+od_flow_data <- od_flow_data |> left_join(fl_cb_final, by=c("origin_id" = "ZIP_CODE"))
+```
+
+
+# 1. Exploring correlations
+Visualising their correlations:
+```{r}
+# Check correlation matrix
+cor_vars <- c(#"hh_median_income ", #to compare with SES related cluster vars
+              "X._hh_below_poverty",
+              "X._total_noveh", 
+              #"X._cb_female_medicaid",
+              #"X._cb_nonwhite_female_unins",
+              #"X._nonwhite_female_cb",
+              
+              "med_income",
+              "pct_medicaid_cf19_64",
+              "pct_uninsured_cb",
+              "pct_nonwhite_cb",
+              "cb_density",
+              
+              "X._food_stamps", "X._food_insecurity", "X._housing_insecurity", "X._lack_transportation", "X._lack_se_support", #These six are Health-Related-Needs (https://experience.arcgis.com/experience/22c7182a162d45788dd52a2362f8ed65)
+              
+              
+              "X._high_blood_pressure","X._diabetes","X._obesity","X._depression","X._asthma", "X._heart_disease","X._pulmonary_disease",  "X._stroke", "X._teeth_lost"
+              
+               #There are many Health-Outcomes, but I picked these 9  (https://experience.arcgis.com/experience/22c7182a162d45788dd52a2362f8ed65)
+              )
+
+cor_matrix <- cor(od_flow_data[, cor_vars], use = "complete.obs")
+
+corrplot::corrplot(cor_matrix, method = "color", type = "upper", order = "hclust")
+```
+So we can see many are positively correlated, it's the PLACES data! the social bundle, and the health bundle. What we'll do is 1) not use the social ones, just stick with our individual variables, and 2) group the health ones as follows (next section)
+
+# 2. Creating SVI-style health outcomes var.
+
+As the 10 health outcome variables are highly correlated, it is more useful to represent it as 1 categorical variable that describes the general health outcome of the zip, ranked against other zips in the state. This is how the SVI was created. 
+```{r}
+health_outcomes_vars <- c(
+  "X._cancer",
+  "X._teeth_lost",
+  "X._high_blood_pressure",
+  "X._stroke",               
+  "X._heart_disease",        
+  "X._pulmonary_disease",    
+  "X._diabetes",
+  "X._asthma",               
+  "X._depression",    
+  "X._obesity"
+  )
+
+health_outcomes_df <- od_flow_data |> group_by(origin_id) |>
+  summarise(across(all_of(health_outcomes_vars), ~ first(.x)))
+
+
+health_outcomes_df <- health_outcomes_df |> mutate(
+    across(all_of(health_outcomes_vars), ~ percent_rank(.x),  #computes percentile rank across all ZIPs in the analysis for each variable. i.e., the highest value is rank 1, the median values get a score ~0.5, the 85th percentil value get a score ~0.85, etc. top rscore is 1.
+           .names = "{.col}_pct"))
+
+health_outcomes_df <- health_outcomes_df |>
+  rowwise() |>
+  mutate(
+    health_vuln_theme = mean(c_across(ends_with("_pct")), na.rm = TRUE) #mean across all variables
+  ) |>
+  ungroup()
+
+# Rank the composite into a statewide percentile, plus convenient bins
+health_outcomes_df <- health_outcomes_df |>
+  mutate(
+    health_vuln_theme_pct  = percent_rank(health_vuln_theme),
+    health_vuln_theme_tertile = factor(ntile(health_vuln_theme, 3),
+                                        levels = 1:3,
+                                        labels = c("Lowest", "Moderate", "Highest"))
+  )
+```
+
+## Figure 2 (the health vunerability tertiles (box plot) and map)
+Making objects for the map in this figure:
+```{r}
+fl_state <- rnaturalearth::ne_states(country = "United States of America", returnclass = "sf") |>
+  dplyr::filter(name == "Florida") |>
+  sf::st_transform(4326)
+
+us_states <- rnaturalearth::ne_states(country = "United States of America", returnclass = "sf") |>
+  sf::st_transform(4326)
+
+non_fl_land <- suppressWarnings(sf::st_difference(sf::st_union(us_states), sf::st_union(fl_state))) |>
+  sf::st_as_sf()
+
+bbox_fl <- sf::st_bbox(fl_state)
+dx <- as.numeric((bbox_fl["xmax"] - bbox_fl["xmin"]) * 0.01)
+dy <- as.numeric((bbox_fl["ymax"] - bbox_fl["ymin"]) * 0.0025)
+bbox_fl_expanded <- c(
+  xmin = as.numeric(bbox_fl["xmin"]) - dx,
+  ymin = as.numeric(bbox_fl["ymin"]) - dy,
+  xmax = as.numeric(bbox_fl["xmax"]) + dx,
+  ymax = as.numeric(bbox_fl["ymax"]) + dy)
+
+#The cities in florida
+us_cities <- maps::us.cities |> as_tibble() |> filter(country.etc == "FL") 
+us_cities$name <- sub(" FL$", "", us_cities$name)
+cities_sf <- st_as_sf(us_cities, coords = c("long", "lat"), crs = 4326) |> mutate(pop = as.numeric(pop))
+```
+
+Plotting and saving the boxplot (left side):
+```{r}
+nice_labels <- c(
+  X._cancer = "Cancer",
+  X._teeth_lost = "Teeth lost",
+  X._high_blood_pressure = "High blood\npressure",
+  X._stroke = "Stroke",
+  X._heart_disease = "Heart\ndisease",
+  X._pulmonary_disease = "Pulmonary\ndisease",
+  X._diabetes = "Diabetes",
+  X._asthma = "Asthma",
+  X._depression = "Depression",
+  X._obesity = "Obesity")
+
+health_long <- health_outcomes_df |>
+  pivot_longer(
+    cols = all_of(health_outcomes_vars),
+    names_to = "variable",
+    values_to = "value")
+
+
+health_boxplot <- ggplot(
+  health_long,
+  aes(
+    x = health_vuln_theme_tertile,
+    y = value,
+    fill = health_vuln_theme_tertile
+  )
+) +
+  geom_boxplot(
+    outlier.alpha = 0.25,
+    width = 0.9,
+    linewidth = 0.3,
+    color = "grey40"
+  ) +
+  facet_wrap(
+    ~ variable,
+    scales = "free_y",
+    ncol = 2,
+    labeller = as_labeller(nice_labels)
+  ) +
+  scale_fill_brewer(palette = "Purples") +
+  labs(
+    x = NULL,
+    y = "ZIP-level % disease prevalence"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+    axis.text.y = element_text(size = 9),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.spacing = unit(0.5, "lines"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+```
+
+Plotting and the corresponding map (right side). First the set up:
+```{r}
+#Making the SF for health outcomes.
+desired_levels <- c("Lowest", "Moderate", "Highest")
+
+health_outcomes_sf <- health_outcomes_df |> left_join(zip_sf_poly |> select("origin_id"), by="origin_id") |> st_as_sf()
+
+health_outcomes_sf <- health_outcomes_sf |>
+  mutate(health_vuln_theme_tertile = factor(health_vuln_theme_tertile,
+                                            levels = desired_levels))
+
+# Non-florida layers--> fl state polygon
+fl_state <- rnaturalearth::ne_states(
+  country = "United States of America",
+  returnclass = "sf") |>
+  filter(name == "Florida")
+
+# US land (states dissolved)
+us_states <- rnaturalearth::ne_states(
+  country = "United States of America",
+  returnclass = "sf")
+
+us_land <- us_states |>
+  st_union() |>
+  st_as_sf() |>
+  mutate(id = 1)
+
+# Non-Florida land = US land minus Florida
+non_fl_land <- suppressWarnings(st_difference(us_land, st_union(fl_state)))
+
+# A tight plotting extent around Florida
+bbox_fl <- st_bbox(fl_state)
+
+dx <- (bbox_fl["xmax"] - bbox_fl["xmin"]) * 0.01
+dy <- (bbox_fl["ymax"] - bbox_fl["ymin"]) * 0.01
+
+bbox_fl_expanded <- c(
+  xmin = bbox_fl["xmin"] - dx,
+  ymin = bbox_fl["ymin"] - dy,
+  xmax = bbox_fl["xmax"] + dx,
+  ymax = bbox_fl["ymax"] + dy)
+
+names(bbox_fl_expanded) <- c("xmin", "ymin", "xmax", "ymax")
+```
+
+Now plotting:
+```{r}
+# Create map
+pop_breaks <- c(40000, 66900, 97000, 809874)
+pop_labels <- c("40k (min.)", "67k (med.)", "97k (mean)", "810k (max.)")
+
+
+health_map <- ggplot() +
+
+  geom_sf(data = non_fl_land, fill = "grey70", color = NA) +
+  geom_sf(data = fl_state, fill = "grey78", color = NA) +
+
+  geom_sf(
+    data  = health_outcomes_sf,
+    aes(fill = health_vuln_theme_tertile), alpha=0.8,
+    color = NA) +
+
+  geom_sf(data  = fl_state, fill = NA, color = "grey40", linewidth = 0.1) +
+  
+  geom_sf(data = cities_sf, fill = "grey10", aes(size = pop), alpha = 0.4) +
+  geom_text(
+    data = us_cities |> filter(pop > 97000),
+    aes(x = long, y = lat, label = name),
+    size = 3,
+    color = "black",
+    fontface = "bold",
+    check_overlap = TRUE,
+    nudge_x = -0.37,
+    nudge_y = 0.1) +
+
+  scale_fill_brewer(palette = "Purples", name = "Disease prevelance tertile", drop = FALSE)+
+  scale_size_continuous(
+    name   = "City population",
+    range  = c(0.2, 5),
+    breaks = pop_breaks,
+    labels = pop_labels) +
+  
+  annotation_scale(location = "bl") +
+  annotation_north_arrow(
+    location = "tr", which_north = "true",
+    style = north_arrow_fancy_orienteering) +
+  
+  coord_sf(
+  xlim = c(bbox_fl_expanded["xmin"], bbox_fl_expanded["xmax"]),
+  ylim = c(bbox_fl_expanded["ymin"], bbox_fl_expanded["ymax"]),
+  expand = FALSE) +
+  
+  theme_minimal() +
+  theme(
+    legend.position = c(0.3, 0.06),
+    legend.justification = c("right", "bottom"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.background = element_rect(fill = "#82cdcf", color = NA),
+  )
+```
+
+Combining both, to create Figure 2.
+```{r, eval=FALSE}
+#COMBINE BOTH
+# Combine boxplots and Florida map
+health_boxplot <- health_boxplot +
+  theme(
+    plot.margin = margin(0, 0, 0, 0)
+  )
+
+health_map <- health_map +
+  theme(
+    plot.margin = margin(0, 0, 0, 0)
+  )
+
+
+combined_figure <- health_boxplot + health_map +
+  plot_layout(
+    ncol = 2,
+    widths = c(1, 2.7)
+  )
+
+# combined_figure
+# ggsave(here("figures/FIG2.png"), combined_figure, width = 2.9, height = 8, dpi = 300)
+
+ggsave(here("figures/FIG2_left.png"), health_boxplot, width = 2.9, height = 8, dpi = 300)
+ggsave(here("figures/FIG2_right.png"), health_map, width = 7, height = 8, dpi = 300)
+```
+(note, I counldn't figure out how to remove the white space so manually fixed this up in ppt).
+
+# 3. Examining the dep and indep variables, descriptively
+
+## Flow
+The basic structure:
+```{r}
+cat("Total observations:", nrow(od_flow_data), "\n")
+cat("Total origins:", n_distinct(od_flow_data$origin_id), "\n")
+cat("Total destinations:", n_distinct(od_flow_data$dest_id), "\n")
+cat("Expected pairs:", n_distinct(od_flow_data$origin_id) * n_distinct(od_flow_data$dest_id), "\n\n")
+```
+
+Flow Distribution Analysis:
+```{r}
+# Distribution of positive flows
+flow_dist_plot <- ggplot(od_flow_data |> filter(flows > 0), 
+                         aes(x = flows)) +
+  geom_histogram(bins = 50, fill = "steelblue", alpha = 0.7) +
+  scale_x_log10(labels = comma) +
+  labs(title = "Distribution of Positive Flows (log scale)",
+       x = "Number of Trips", y = "Count") +
+  theme_minimal()
+
+flow_dist_plot
+```
+##  Figure 3
+
+Let's recreate the flow spatial map:
+```{r}
+#Build origins, destinations, and desire lines from od_flow_data
+od_df <- od_flow_data |>
+  dplyr::filter(!is.na(flows), flows > 0)
+
+origins_pts <- od_df |>
+  dplyr::select(ZIP_LONG, ZIP_LAT) |>
+  dplyr::distinct() |>
+  sf::st_as_sf(coords = c("ZIP_LONG", "ZIP_LAT"), crs = 4326)
+
+facilities_pts <- od_df |>
+  dplyr::select(Long, Lat) |>
+  dplyr::distinct() |>
+  sf::st_as_sf(coords = c("Long", "Lat"), crs = 4326)
+
+od_lines <- od_df |>
+  dplyr::rowwise() |>
+  dplyr::mutate(
+    geometry = sf::st_sfc(
+      sf::st_linestring(matrix(c(ZIP_LONG, Long, ZIP_LAT, Lat), ncol = 2, byrow = FALSE)),
+      crs = 4326
+    )
+  ) |>
+  dplyr::ungroup() |>
+  sf::st_as_sf()
+
+#legend
+flow_levels <- c("1-12 (Q1)", "13-40 (Q2)", "41-271 (Q3)", "≥272 (Q4)")
+od_lines <- od_lines |>
+  dplyr::mutate(
+    prenat_total_class = dplyr::case_when(
+      flows > 0 & flows <= 12 ~ "1-12 (Q1)",
+      flows > 12 & flows <= 40  ~ "13-40 (Q2)",
+      flows > 40 & flows <= 271 ~ "41-271 (Q3)",
+      flows > 271 ~ "≥272 (Q4)"
+    ),
+    prenat_total_class = factor(prenat_total_class, levels = flow_levels)
+  ) |>
+  dplyr::arrange(flows)   #small first, big last (so big flows draw on top)
+
+
+flow_cols <- c("#FEE6CE", "#FDAE6B", "#F16913", "#7F2704")
+names(flow_cols) <- flow_levels
+flow_lw   <- c(0.05, 0.10, 0.2, 0.3)
+names(flow_lw) <- flow_levels
+facilities_pts$Type <- "Hospitals"
+origins_pts$Type <- "ZIP centroids"
+```
+
+The plot:
+```{r, eval=FALSE}
+p <- ggplot() +
+  geom_sf(data = non_fl_land, fill = "grey70", color = NA) +
+  geom_sf(data = fl_state,    fill = "grey77", color = NA) +
+
+  geom_sf(
+    data = od_lines,
+    aes(color = prenat_total_class, linewidth = prenat_total_class),
+    alpha = 0.6, lineend = "round",
+    show.legend = "line") +
+
+  geom_sf(data = fl_state, fill = NA, color = "grey40", linewidth = 0.1) +
+
+  geom_sf(
+    data = facilities_pts,
+    aes(shape = Type, fill = Type),
+    color = "NA", size = 1, alpha = 0.85,
+    inherit.aes = FALSE, show.legend = TRUE) +
+  geom_sf(
+    data = origins_pts,
+    aes(shape = Type, fill = Type),
+    color = "NA", size = 0.6, alpha = 0.85,
+    inherit.aes = FALSE, show.legend = TRUE) +
+
+  scale_color_manual(
+    name   = "Prenatal Flow Volume",
+    values = flow_cols,
+    breaks = flow_levels,
+    drop   = FALSE) +
+  scale_linewidth_manual(
+    values = flow_lw,
+    breaks = flow_levels,
+    guide  = "none") +
+
+  scale_shape_manual(
+    name   = "Locations",
+    values = c("Hospitals" = 21, "ZIP centroids" = 22)) +
+  scale_fill_manual(
+    name   = "Locations",
+    values = c("Hospitals" = "#2CA300", "ZIP centroids" = "#5D3FD3")) +
+
+  guides(
+    color = guide_legend(
+      ncol = 1, title.position = "top", title.hjust = 0.5,
+      override.aes = list(linetype = 1, linewidth = 3, shape = NA, alpha = 1),
+      order = 1),
+    shape = guide_legend(
+      ncol = 1, title.position = "top", title.hjust = 0.5,
+      override.aes = list(size = 3, color = "grey25"),
+      order = 2),
+    fill  = guide_legend(order = 2)) +
+  
+  ggspatial::annotation_scale(location = "bl") +
+  ggspatial::annotation_north_arrow(location = "tr", which_north = "true",
+                                    style = ggspatial::north_arrow_fancy_orienteering) +
+  coord_sf(
+    xlim = c(bbox_fl_expanded["xmin"], bbox_fl_expanded["xmax"]),
+    ylim = c(bbox_fl_expanded["ymin"], bbox_fl_expanded["ymax"]),
+    expand = FALSE) +
+  theme_minimal() +
+  theme(
+    legend.position = c(0.25, 0.06),
+    legend.justification = c("right", "bottom"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.background = element_rect(fill = "#82cdcf", color = NA))
+
+ggsave(filename = here::here("figures/FIG3.png"), plot = p, width = 7, height = 8, dpi = 300)
+```
+
+## Figure 1
+Now a hospital context map:
+```{r}
+facilities_pts_wcontext <- od_flow_data |> group_by(dest_id) |>
+  summarise(fac_OBBD_cat = first(OBBD_cat),
+            Long = first(Long), Lat = first(Lat)) |>
+  sf::st_as_sf(coords = c("Long", "Lat"), crs = 4326)
+
+
+facilities_pts_wcontext$fac_OBBD_cat <- factor(
+  facilities_pts_wcontext$fac_OBBD_cat,
+  levels = c(
+    "0. No OB Dep or Beds",
+    "1. OB Dep but No Beds",
+    "2. Below Median OB Beds",
+    "3. Median to Q3 OB Beds OB Beds",
+    "4. Q3 and above OB Beds"
+  ),
+  labels = c(
+    "No dep and/or beds",
+    "No dep and/or beds",
+    "< Median",
+    "Median-Q3",
+    "Q3+"
+  )
+)
+
+## also create a zip object with the rurality! For mapping.
+zip_sf_poly_outflows <- zip_sf_poly |> left_join(
+  od_flow_data |> group_by(origin_id) |> summarise(total_outflows = sum(flows),
+                                                   ZIP_rural = first(Rural)), by="origin_id")
+
+zip_sf_poly_outflows <- st_make_valid(zip_sf_poly_outflows) 
+```
+```{r, eval=FALSE}
+# the map 
+p_context <- ggplot() +
+
+  geom_sf(data = non_fl_land, fill = "grey70", color = NA) +
+  geom_sf(data = fl_state, fill = "grey77", color = NA) +
+  
+  geom_sf(
+    data = zip_sf_poly_outflows,
+    aes(fill = ZIP_rural),  
+    color = NA,
+    alpha = 0.75
+  ) +
+
+  geom_sf(
+    data = facilities_pts_wcontext,
+    aes(size = fac_OBBD_cat),
+    shape = 21,
+    fill = "#2CA300",
+    color = "grey20",
+    alpha = 0.9
+  ) +
+  
+  geom_text(
+    data = us_cities |> filter(pop > 97000),
+    aes(x = long, y = lat, label = name),
+    size = 3,
+    color = "black",
+    fontface = "bold",
+    check_overlap = TRUE,
+    nudge_x = -0.37,
+    nudge_y = 0.1) +
+  
+  # state outline on top
+  geom_sf(data = fl_state, fill = NA, color = "grey40", linewidth = 0.2) +
+
+  # scales
+  scale_fill_manual(
+    name = "ZIP rurality",
+    values = c(
+      "Non-rural" = "#F2B705",
+      "Rural" = "darkorange3"
+    )
+  ) +
+  
+  scale_size_manual(
+  name = "Facility OB capacity",
+  values = c(
+    "No dep and/or beds" = 1.5,
+    "< Median" = 2.5,
+    "Median-Q3"= 4.0,
+    "Q3+" = 6.0
+  )
+)+
+
+
+  # map decorations
+  ggspatial::annotation_scale(location = "bl") +
+  ggspatial::annotation_north_arrow(
+    location = "tr",
+    which_north = "true",
+    style = ggspatial::north_arrow_fancy_orienteering
+  ) +
+  coord_sf(
+  xlim = c(bbox_fl_expanded["xmin"], bbox_fl_expanded["xmax"]),
+  ylim = c(bbox_fl_expanded["ymin"], bbox_fl_expanded["ymax"]),
+  expand = FALSE) +
+  theme_minimal() +
+  theme(
+    legend.position = c(0.01, 0.08),
+    legend.justification = c("left", "bottom"),
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.background = element_rect(fill = "#82cdcf", color = NA)
+  )
+
+ggsave(
+  filename = here::here("figures/FIG1.png"),
+  plot = p_context,
+  width = 7,
+  height = 8,
+  dpi = 300
+)
+```
+
+Dependent variable distributions, just exploring... won't report this
+```{r}
+continuous_vars <- c("log_distance", "distance", "X._cb_female_unins", 
+                     "X._nonwhite_female_cb", "X._cb_female_medicaid",
+                     "X._hh_below_poverty", "X._total_noveh",
+                     "mode_medicare_pricing_for_established_patient", "mode_copay_for_new_patient")
+
+# Filter to variables that exist
+continuous_vars <- continuous_vars[continuous_vars %in% names(od_flow_data)]
+
+# Plot distributions
+od_flow_data |>
+  dplyr::select(c(continuous_vars)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue", alpha = 0.7) +
+  facet_wrap(~variable, scales = "free", ncol = 3) +
+  labs(title = "Distribution of Continuous Variables",
+       x = NULL, y = "Count") +
+  theme_minimal()
+
+categorical_vars <- c("urbanicity", "OBBD_cat", "health_outcomes_cluster", "health_needs_cluster")
+
+# Filter to variables that exist
+categorical_vars <- categorical_vars[categorical_vars %in% names(od_flow_data)]
+
+# Visualize
+od_flow_data |>
+  dplyr::select(all_of(categorical_vars)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  count(variable, value) |>
+  ggplot(aes(x = reorder(value, n), y = n, fill = variable)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~variable, scales = "free", ncol = 2) +
+  labs(title = "Categorical Variable Frequencies",
+       x = NULL, y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+```
+
+# 4.  NB modeling
+
+## Additional covariate prep:
+Add the health tertiles:
+```{r}
+od_flow_data <- od_flow_data |> left_join(health_outcomes_df |> select(origin_id,health_vuln_theme_tertile), by="origin_id")
+```
+
+Add the hospital rurality, plus inflow and outflow, just for curiousity/arrangement:
+```{r}
+hospID_sf_inflows <- hospID_sf |> left_join(
+  od_flow_data |> group_by(dest_id) |> summarise(total_inflows = sum(flows)), by="dest_id")
+
+hospID_sf_inflows <- st_transform(hospID_sf_inflows, st_crs(zip_sf_poly_outflows))
+
+hosp_withzips <- st_join(hospID_sf_inflows, zip_sf_poly_outflows, left = TRUE, join = st_within)
+
+zip_rural_lookup <- od_flow_data |>
+  distinct(origin_id, Rural) |>
+  rename(Hospital_Rural = Rural)
+
+hosp_rural <- hosp_withzips |>
+  st_drop_geometry() |>
+  left_join(zip_rural_lookup, by = "origin_id") |>
+  select(dest_id, Hospital_Rural) |>
+  mutate(Hospital_Rural = ifelse(Hospital_Rural |> is.na(), "Rural", Hospital_Rural))
+
+#"Hospital_Rural"
+od_flow_data <- od_flow_data |>
+  left_join(hosp_rural, by = c("dest_id"))
+od_flow_data <- od_flow_data |> mutate(Hospital_Rural = as.factor(Hospital_Rural),
+                                       Rural = as.factor(Rural))
+```
+
+Adding a more collapsed version of the OD beds cat
+```{r}
+od_flow_data <- od_flow_data |>
+  mutate(
+    OBBD_cat_collapsed = fct_collapse(
+      OBBD_cat,
+      "1 None/DepNoBeds" = c("0. No OB Dep or Beds", "1. OB Dep but No Beds"),
+      "2 Below Median Beds" = "2. Below Median OB Beds",
+      "3 Median to Q3" = "3. Median to Q3 OB Beds OB Beds",
+      "4 Q3 and above" = "4. Q3 and above OB Beds"))
+```
+
+Household income:
+```{r}
+od_flow_data <- od_flow_data |> mutate(med_income_1000 = med_income/1000)
+```
+
+Adding a binary variable, if it is or is not a nearest hospital
+```{r}
+od_flow_data <- od_flow_data |>
+  group_by(origin_id) |>
+  mutate(nearest_hosp = if_else(
+    road_net_distance_km == min(road_net_distance_km, na.rm = TRUE),1, 0)) |>
+  ungroup() |>
+  mutate(nearest_hosp = as.factor(nearest_hosp))
+
+
+od_flow_data <- od_flow_data |>
+  group_by(origin_id) |>
+  arrange(road_net_distance_km) |>
+  mutate(dist_rank = row_number()) |>
+  ungroup() |>
+  mutate(rank_cat = case_when(dist_rank == 1 ~ "1",
+                              dist_rank <= 3 ~ "2-3",
+                              dist_rank <= 5 ~ "4-5",
+                              TRUE ~ "6+") |> as.factor())
+od_flow_data$rank_cat |> summary()
+```
+
+
+## Comparing alternative models, increasing complexity
+
+### Final model (in the paper, object m_full_wInts)
+```{r}
+# NULL
+m_0 <- glmmTMB(
+  flows ~ 1,
+  family = nbinom2(link="log"),
+  data = od_flow_data)
+
+# DISTANCE ONLY
+m_dist <- glmmTMB(
+  flows ~ road_net_distance_km,
+  family = nbinom2(link="log"),
+  data = od_flow_data)
+
+# ORIGIN-BASED COVARIATES ONLY
+m_origin <- glmmTMB(
+  flows ~ 
+    road_net_distance_km +
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    cb_density,
+  family = nbinom2(link="log"),
+  data = od_flow_data)
+
+#DESTINATION ONLY
+m_dest <- glmmTMB(
+  flows ~ 
+    road_net_distance_km +
+    OBBD_cat_collapsed +
+    Hospital_Rural,
+  family = nbinom2(link="log"),
+  data = od_flow_data
+)
+
+m_full <- glmmTMB(
+  flows ~ 
+    #DISTANCE
+    road_net_distance_km +
+    #ORIGINS
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    cb_density +
+    #DEST
+    Hospital_Rural +
+    OBBD_cat_collapsed,
+  family = nbinom2(link="log"),
+  data = od_flow_data
+)
+
+
+m_full_wInts <- glmmTMB(
+  flows ~ 
+    #DISTANCE
+    road_net_distance_km +
+    # INTERACTIONS
+    road_net_distance_km * OBBD_cat_collapsed +
+    road_net_distance_km * Hospital_Rural +
+    Hospital_Rural * OBBD_cat_collapsed + #NOTE... very few flows if not using collapsed version, see  `with(od_flow_data, table(Hospital_Rural, OBBD_cat))`
+    Hospital_Rural * Rural +
+    
+    #nearest_hosp + 
+    #rank_cat+
+    #road_net_distance_km * nearest_hosp +  makes AIC less good...
+    
+    #ORIGINS
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    cb_density +
+    
+    #DEST
+    Hospital_Rural +
+    OBBD_cat_collapsed,
+  
+  family = nbinom2(link="log"),
+  data = od_flow_data)
+```
+ 
+```{r}
+summary(m_dist)
+summary(m_origin)
+summary(m_dest)
+summary(m_full) #note, using the non collapsed OBBD_cat (with 5 cats instead of 4 doesn't improve fit much, so might as well keep 4)
+summary(m_full_wInts)
+```
+
+Comparing log liklihood improvements, and improvements to AIC
+```{r, appendix-table2}
+logLik(m_dist)
+logLik(m_origin)
+logLik(m_dest)
+logLik(m_full)
+logLik(m_full_wInts)
+
+AIC(m_dist, m_origin, m_dest, m_full,m_full_wInts) # lowest, with Ints!
+```
+
+TLDR: Going with `m_full_wInts`, it has the best diagnostics!
+```{r}
+cbind(Estimate = fixef(m_full_wInts)$cond,
+          IRR = exp(confint(m_full_wInts))) |> round(3)
+
+t <- data.frame(
+  Variable = names(fixef(m_full_wInts)$cond),
+  Estimate = fixef(m_full_wInts)$cond |> round(3),
+  IRR = exp(fixef(m_full_wInts)$cond) |> round(3),
+  CI = paste0(
+    exp(confint(m_full_wInts)[, 1]) |> round(3),
+    "-",
+    exp(confint(m_full_wInts)[, 2]) |> round(3))
+  )
+```
+
+```{r}
+saveRDS(m_full_wInts, here("data-raw/m_full_wInts.rds"))
+saveRDS(od_flow_data, here("data-raw/m_full_wInts_datainput.rds"))
+```
+
+## (Table 1)
+Generating the values for Table 1
+```{r}
+# rows actually used in the fitted model
+model_data <- model.frame(m_full_wInts)
+nrow(model_data)
+nrow(od_flow_data)
+```
+
+```{r}
+summary(model_data$flows)
+
+quantile(
+  model_data$road_net_distance_km,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+)
+
+table(model_data$Hospital_Rural)
+table(model_data$OBBD_cat_collapsed)
+table(model_data$Hospital)
+table(model_data$health_vuln_theme_tertile)
+
+quantile(
+  model_data$pop_density_km2,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+)
+
+quantile(
+  model_data$cb_density,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+) |> round(1)
+
+quantile(
+  model_data$pct_uninsured_cb,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+)|> round(1)
+
+quantile(
+  model_data$pct_nonwhite_cb,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+)|> round(1)
+
+quantile(
+  model_data$pct_medicaid_cf19_64,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+) |> round(1)
+
+quantile(
+  model_data$med_income_1000,
+  probs = c(0, 0.25, 0.50, 0.75, 1),
+  na.rm = TRUE
+) |> round(1)
+```
+
+## Some supplemental tests.. with # of cb_women. 
+```{r}
+m_cbwomen <- update(
+  m_full_wInts,
+  . ~ . + cb_women
+)
+m_cbwomen_nodensity <- glmmTMB(
+  flows ~
+    road_net_distance_km +
+    road_net_distance_km * OBBD_cat_collapsed +
+    road_net_distance_km * Hospital_Rural +
+    Hospital_Rural * OBBD_cat_collapsed +
+    Hospital_Rural * Rural +
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    cb_women +
+    Hospital_Rural +
+    OBBD_cat_collapsed,
+  family = nbinom2(link="log"),
+  data = od_flow_data
+)
+m_offset <- glmmTMB(
+  flows ~
+    road_net_distance_km +
+    road_net_distance_km * OBBD_cat_collapsed +
+    road_net_distance_km * Hospital_Rural +
+    Hospital_Rural * OBBD_cat_collapsed +
+    Hospital_Rural * Rural +
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    Hospital_Rural +
+    OBBD_cat_collapsed +
+    offset(log(cb_women + 1)),
+  family = nbinom2(link="log"),
+  data = od_flow_data
+)
+```
+
+```{r}
+AIC(m_cbwomen)
+AIC(m_cbwomen_nodensity)
+AIC(m_offset)
+
+summary(m_cbwomen)
+summary(m_cbwomen_nodensity)
+summary(m_offset)
+```
+
+### Supplemental counts
+
+Facility-level summary:
+```{r}
+facility_summary <- od_flow_data |>
+  group_by(dest_id) |>
+  summarise(
+    OBBD_cat_collapsed = first(OBBD_cat_collapsed),
+    Hospital_Rural = first(Hospital_Rural),
+    Long = first(Long),
+    Lat = first(Lat),
+
+    # catchment
+    mean_catchment_km = mean(road_net_distance_km, na.rm = TRUE),
+    weighted_catchment_km =
+      weighted.mean(
+        road_net_distance_km,
+        w = flows,
+        na.rm = TRUE
+      ),
+
+    # total facility flows
+    total_flows = sum(flows, na.rm = TRUE),
+
+    .groups = "drop"
+  )
+```
+
+Nearest hospital distance:
+```{r}
+facility_sf <- facility_summary |>
+  st_as_sf(
+    coords = c("Long", "Lat"),
+    crs = 4326
+  ) |>
+  st_transform(3086)   # Florida Albers
+
+dist_mat <- st_distance(facility_sf)
+
+diag(dist_mat) <- units::set_units(Inf, "m")
+
+facility_summary$nearest_hospital_km <-
+  apply(dist_mat, 1, min) / 1000
+```
+
+Final table:
+```{r}
+ob_capacity_context <- facility_summary |>
+  group_by(OBBD_cat_collapsed) |>
+  summarise(
+    facilities = n(),
+
+    rural_facilities = sum(Hospital_Rural == "Rural"),
+    pct_rural = round(
+      100 * mean(Hospital_Rural == "Rural"),
+      1
+    ),
+
+    mean_nearest_hospital_km =
+      round(mean(nearest_hospital_km), 1),
+
+    median_nearest_hospital_km =
+      round(median(nearest_hospital_km), 1),
+
+    mean_catchment_km =
+      round(mean(mean_catchment_km), 1),
+
+    mean_weighted_catchment_km =
+      round(mean(weighted_catchment_km, na.rm=TRUE), 1),
+
+    mean_flows =
+      round(mean(total_flows), 0),
+
+    median_flows =
+      round(median(total_flows), 0),
+
+    .groups = "drop"
+  )
+
+ob_capacity_context
+```
+
+```{r}
+# one row per facility
+facility_comp <- od_flow_data |>
+  distinct(
+    dest_id,
+    OBBD_cat_collapsed,
+    Long,
+    Lat,
+    .keep_all = TRUE
+  ) |>
+  select(
+    dest_id,
+    OBBD_cat_collapsed,
+    Long,
+    Lat
+  ) |>
+  st_as_sf(
+    coords = c("Long", "Lat"),
+    crs = 4326
+  ) |>
+  st_transform(3086)
+
+# helper
+get_nn_distance <- function(from_sf, to_sf){
+
+  dmat <- st_distance(from_sf, to_sf)
+
+  apply(dmat, 1, min) |>
+    as.numeric() / 1000
+}
+
+# ---- No OB -> nearest larger facility ----
+no_ob <- facility_comp |>
+  filter(OBBD_cat_collapsed == "1 None/DepNoBeds")
+
+larger_than_no_ob <- facility_comp |>
+  filter(
+    OBBD_cat_collapsed %in%
+      c(
+        "2 Below Median Beds",
+        "3 Median to Q3",
+        "4 Q3 and above"
+      )
+  )
+
+no_ob$nearest_larger_km <-
+  get_nn_distance(no_ob, larger_than_no_ob)
+
+# ---- Below Median -> nearest Median-Q3 or Q3+ ----
+below_med <- facility_comp |>
+  filter(OBBD_cat_collapsed == "2 Below Median Beds")
+
+larger_than_below <- facility_comp |>
+  filter(
+    OBBD_cat_collapsed %in%
+      c(
+        "3 Median to Q3",
+        "4 Q3 and above"
+      )
+  )
+
+below_med$nearest_larger_km <-
+  get_nn_distance(below_med, larger_than_below)
+
+# ---- Median-Q3 -> nearest Q3+ ----
+med_q3 <- facility_comp |>
+  filter(OBBD_cat_collapsed == "3 Median to Q3")
+
+q3plus <- facility_comp |>
+  filter(OBBD_cat_collapsed == "4 Q3 and above")
+
+med_q3$nearest_larger_km <-
+  get_nn_distance(med_q3, q3plus)
+
+# ---- Combine ----
+competition_summary <-
+  bind_rows(
+    no_ob,
+    below_med,
+    med_q3
+  ) |>
+  st_drop_geometry() |>
+  group_by(OBBD_cat_collapsed) |>
+  summarise(
+    facilities = n(),
+    mean_nearest_larger_km =
+      round(mean(nearest_larger_km), 1),
+    median_nearest_larger_km =
+      round(median(nearest_larger_km), 1)
+  )
+
+competition_summary
+```
+
+#5. NB Model Diagnoistic
+
+## Checking collinearity, residuals, dispersion, uniformity and outliers
+
+First, let's check the model fit! These are some standard diagnostics. 
+```{r}
+performance::check_collinearity(m_full_wInts)
+sim_off <- DHARMa::simulateResiduals(m_full_wInts, n = 1000)
+DHARMa::testDispersion(sim_off)
+testUniformity(sim_off)
+plot(sim_off)
+```
+
+1. multicollinearity is not an issue. everything is under adj. VIF of 3. 
+2. the data is highly dispersed. NB is designed to handle overdispersion.
+
+# 6. Visualising the model terms, direct effects and interaction terms
+
+Re: interaction terms, lets visualise each interaction with 1 plot, so separate the non-rural vs. rural hospital plots with hospital categorical lines. 
+- binary category plot (rural)
+- multiple category plot (urban hospital vs. no bed, vs. median to Q3, Q3 to above --> and rural hospital vs. no bed, vs. median to Q3, Q3 to above)
+
+Plot interaction...
+
+First this. This first plot should represent Distance x OB capacity (road_net_distance_km : OBBD_cat_collapsed). The next plot should represent Distance x Hospital_Rural (road_net_distance_km : Hospital_rural). Shouldn't segment it by hospital type? Check this...
+
+```{r}
+## 0) Confirm factor levels used in the model
+levels(od_flow_data$Hospital_Rural)# "Non-rural" "Rural"
+levels(od_flow_data$OBBD_cat_collapsed)      # "1 None/DepNoBeds" "2 Below Median Beds" "3 Median to Q3" "4 Q3 and above"
+levels(od_flow_data$health_vuln_theme_tertile) # "Q1" "Q2" "Q3"
+# Rural appears to be character (levels(NULL)); values likely "Non-rural"/"Rural"
+unique(od_flow_data$Rural)
+
+## 1) Medians for continuous controls
+med_income <- median(od_flow_data$med_income_1000, na.rm = TRUE)
+med_unins <- median(od_flow_data$pct_uninsured_cb, na.rm = TRUE)
+med_nonw <- median(od_flow_data$pct_nonwhite_cb, na.rm = TRUE)
+med_mcaid <- median(od_flow_data$pct_medicaid_cf19_64, na.rm = TRUE)
+med_pop_density <-  median(od_flow_data$cb_density, na.rm=TRUE)
+
+# --- Prediction grid: vary distance + OB capacity only ---
+grid_cap <- expand.grid(
+  road_net_distance_km = seq(0, 200, by = 5),
+  OBBD_cat_collapsed   = levels(od_flow_data$OBBD_cat_collapsed),
+  Hospital_Rural = "Non-rural",
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+newdata_cap <- grid_cap |>
+  mutate(
+    Rural = "Non-rural",
+    health_vuln_theme_tertile = "Lowest",
+    med_income_1000 = med_income,
+    pct_uninsured_cb = med_unins,
+    pct_nonwhite_cb = med_nonw,
+    pct_medicaid_cf19_64 = med_mcaid,
+    cb_density = med_pop_density
+  ) |>
+  mutate(
+    Hospital_Rural = factor(Hospital_Rural, levels = levels(od_flow_data$Hospital_Rural)),
+    OBBD_cat_collapsed = factor(OBBD_cat_collapsed, levels = levels(od_flow_data$OBBD_cat_collapsed)),
+    health_vuln_theme_tertile = factor(health_vuln_theme_tertile,
+                                       levels = levels(od_flow_data$health_vuln_theme_tertile))
+  )
+
+pred_cap <- predictions(
+  m_full_wInts,
+  newdata = newdata_cap,
+  type = "response"
+) |>
+  mutate(
+    ob_label = fct_recode(
+      OBBD_cat_collapsed,
+      "No dep or beds" = "1 None/DepNoBeds",
+      "< Median" = "2 Below Median Beds",
+      "Median-Q3" = "3. Median to Q3 OB Beds OB Beds",
+      "Q3+" = "4 Q3 and above"
+    )
+  )
+
+plot_cap <- ggplot(
+  pred_cap,
+  aes(x = road_net_distance_km, y = estimate,
+      color = ob_label, fill = ob_label)
+) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high),
+              alpha = 0.15, color = NA) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    x = "Distance (km)",
+    y = "Predicted prenatal care flows",
+    color = "",
+    fill = ""
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+
+plot_cap
+```
+Some contrasts (this is figure 4b):
+```{r}
+pred_cap |>
+    filter(road_net_distance_km == 65) |>
+    select(
+        ob_label,
+        estimate)
+```
+
+
+```{r}
+grid_rural <- expand.grid(
+  road_net_distance_km = seq(0, 200, by = 5),
+  Hospital_Rural = levels(od_flow_data$Hospital_Rural),
+  OBBD_cat_collapsed   = "1 None/DepNoBeds",
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+newdata_rural <- grid_rural |>
+  mutate(
+    Rural = "Non-rural",
+    health_vuln_theme_tertile = "Lowest",
+    med_income_1000 = med_income,
+    pct_uninsured_cb = med_unins,
+    pct_nonwhite_cb = med_nonw,
+    pct_medicaid_cf19_64 = med_mcaid,
+    cb_density = med_pop_density
+  ) |>
+  mutate(
+    Hospital_Rural = factor(Hospital_Rural, levels = levels(od_flow_data$Hospital_Rural)),
+    OBBD_cat_collapsed = factor(OBBD_cat_collapsed, levels = levels(od_flow_data$OBBD_cat_collapsed)),
+    health_vuln_theme_tertile = factor(health_vuln_theme_tertile,
+                                       levels = levels(od_flow_data$health_vuln_theme_tertile))
+  )
+
+pred_rural <- predictions(
+  m_full_wInts,
+  newdata = newdata_rural,
+  type = "response"
+)
+```
+
+reporting contrasts:
+```{r}
+rural_contrasts <- expand.grid(
+  road_net_distance_km = 65,
+  Rural = c("Non-rural", "Rural"),
+  Hospital_Rural = c("Non-rural", "Rural"),
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+newdata_rural_contrasts <- rural_contrasts |>
+  mutate(
+    OBBD_cat_collapsed = "1 None/DepNoBeds",
+    health_vuln_theme_tertile = "Lowest",
+    med_income_1000 = med_income,
+    pct_uninsured_cb = med_unins,
+    pct_nonwhite_cb = med_nonw,
+    pct_medicaid_cf19_64 = med_mcaid,
+    cb_density = med_pop_density
+  ) |>
+  mutate(
+    Rural = factor(
+      Rural,
+      levels = levels(od_flow_data$Rural)
+    ),
+    Hospital_Rural = factor(
+      Hospital_Rural,
+      levels = levels(od_flow_data$Hospital_Rural)
+    ),
+    OBBD_cat_collapsed = factor(
+      OBBD_cat_collapsed,
+      levels = levels(od_flow_data$OBBD_cat_collapsed)
+    ),
+    health_vuln_theme_tertile = factor(
+      health_vuln_theme_tertile,
+      levels = levels(od_flow_data$health_vuln_theme_tertile)
+    )
+  )
+
+pred_rural_contrasts <- predictions(
+  m_full_wInts,
+  newdata = newdata_rural_contrasts,
+  type = "response"
+)
+
+pred_rural_contrasts |>
+  select(
+    Rural,
+    Hospital_Rural,
+    estimate,
+    conf.low,
+    conf.high
+  )
+```
+
+so 1612 flows to rural facilities, comapred to 748 to non-rural. 
+
+```{r}
+plot_rural <- ggplot(
+  pred_rural,
+  aes(x = road_net_distance_km, y = estimate,
+      color = Hospital_Rural, fill = Hospital_Rural)
+) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(
+    values = c(
+      "Non-rural" = "#F2B705",
+      "Rural" = "darkorange3"
+    ),
+    name = ""
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Non-rural" = "#F2B705",
+      "Rural" = "darkorange3"
+    ),
+    name = ""
+  ) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high),
+              alpha = 0.15, color = NA) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    x = "Distance (km)",
+    y = "Predicted prenatal care flows",
+    color = "Facility context",
+    fill = "Facility context"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom") 
+
+plot_rural
+```
+
+
+Hospital rural x OB capacity
+```{r}
+med_dist <- median(od_flow_data$road_net_distance_km, na.rm = TRUE)
+
+grid_cap_rural <- expand.grid(
+  road_net_distance_km = med_dist,
+  Hospital_Rural = levels(od_flow_data$Hospital_Rural),
+  OBBD_cat_collapsed   = levels(od_flow_data$OBBD_cat_collapsed),
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+newdata_cap_rural <- grid_cap_rural |>
+  dplyr::mutate(
+    Rural = "Non-rural",  # origin rurality held fixed
+    health_vuln_theme_tertile = "Lowest",
+    med_income_1000 = med_income,
+    pct_uninsured_cb = med_unins,
+    pct_nonwhite_cb = med_nonw,
+    pct_medicaid_cf19_64 = med_mcaid,
+    cb_density = med_pop_density
+  ) |>
+  dplyr::mutate(
+    Hospital_Rural = factor(Hospital_Rural,
+                             levels = levels(od_flow_data$Hospital_Rural)),
+    OBBD_cat_collapsed = factor(OBBD_cat_collapsed,
+                                levels = levels(od_flow_data$OBBD_cat_collapsed)),
+    health_vuln_theme_tertile = factor(
+      health_vuln_theme_tertile,
+      levels = levels(od_flow_data$health_vuln_theme_tertile)
+    )
+  )
+
+pred_cap_rural <- predictions(
+  m_full_wInts,
+  newdata = newdata_cap_rural,
+  type = "response"
+)
+
+pred_cap_rural <- pred_cap_rural |>
+  dplyr::mutate(
+    ob_label = fct_recode(
+      OBBD_cat_collapsed,
+      "No beds / no dept." = "1 None/DepNoBeds",
+      "Below median" = "2 Below Median Beds",
+      "Median-Q3" = "3. Median to Q3 OB Beds OB Beds",
+      "Q3+" = "4 Q3 and above"
+    )
+  )
+
+plot_cap_rural <- ggplot(
+  pred_cap_rural,
+  aes(
+    x = ob_label,
+    y = estimate,
+    color = Hospital_Rural
+  )
+) +
+  geom_point(
+    position = position_dodge(width = 0.5),
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(ymin = conf.low, ymax = conf.high),
+    position = position_dodge(width = 0.5),
+    width = 0.2,
+    linewidth = 0.8
+  ) +
+  scale_color_manual(
+    values = c(
+      "Non-rural" = "darkblue",
+      "Rural" = "orangered"
+    ),
+    name = ""
+  ) +
+  scale_y_continuous(labels = scales::comma, limits = c(0,2000)) +
+  labs(
+    x = "Facility OB capacity",
+    y = "Predicted prenatal care flows") +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 20, hjust = 1)
+  )
+
+plot_cap_rural
+```
+
+## Figure 4 (Paper)
+Combo:
+```{r}
+combined_plot <-plot_rural + plot_cap #+  plot_cap_rural
+
+ggsave(
+  filename = here("figures/FIG4.png"),
+  plot = combined_plot,
+  width = 10,
+  height = 5,
+  dpi = 300)
+```
+
+
+# 7. Outputs for Appendix
+
+## (1) Model excluding the top 1% of travel distance
+
+```{r}
+od_flow_data |>
+  mutate(
+    long_trip = road_net_distance_km > quantile(
+      road_net_distance_km,
+      .95,
+      na.rm = TRUE
+    )
+  ) |>
+  count(long_trip, Rural, Hospital_Rural)
+
+od_flow_data |>
+  # filter(
+  #   road_net_distance_km >
+  #     quantile(road_net_distance_km, .95)
+  # ) |>
+  count(OBBD_cat_collapsed)
+```
+
+```{r}
+od_flow_data_p99 <- od_flow_data |> filter(road_net_distance_km <= quantile(od_flow_data$road_net_distance_km, 0.99) )
+
+nrow(od_flow_data) - nrow(od_flow_data_p99)
+100 *(nrow(od_flow_data) - nrow(od_flow_data_p99)) / nrow(od_flow_data)
+
+m_full_wInts_p99 <- glmmTMB(
+  flows ~
+    road_net_distance_km +
+    road_net_distance_km * OBBD_cat_collapsed +
+    road_net_distance_km * Hospital_Rural +
+    Hospital_Rural * OBBD_cat_collapsed +
+    Hospital_Rural * Rural +
+    Rural +
+    health_vuln_theme_tertile +
+    med_income_1000 +
+    pct_uninsured_cb +
+    pct_nonwhite_cb +
+    pct_medicaid_cf19_64 +
+    cb_density +
+    Hospital_Rural +
+    OBBD_cat_collapsed,
+  family = nbinom2(link = "log"),
+  data = od_flow_data_p99
+)
+```
+```{r}
+summary(m_full_wInts)
+summary(m_full_wInts_p99)
+
+AIC(m_full_wInts)
+AIC(m_full_wInts_p99)
+```
+
+## (2) Nest models, AIC comparisions
+
+Refer to chunk named "appendix-table2". 
+
+<!-- # 8. Some targetted checks, was used for discussion, don't want to completly delete though -->
+<!-- Mean OD distance, by cluster: -->
+<!-- ```{r} -->
+<!-- od_flow_data |> group_by(health_vuln_theme_tertile) |> summarise(w_distance = sum(flows * distance)/sum(flows)) -->
+
+<!-- od_flow_data |> group_by(health_vuln_theme_tertile ) |> summarise(q3_w_distance = weighted.quantile(distance, 0.5, flows)) -->
+<!-- ``` -->
+<!-- Indeed, low health needs (richer) have lower average OD distances, likely living CLOSER to hospitals they visit. -->
+
+<!-- Checking the number of unique destinations per ZIP by cluster and hospital category: -->
+<!-- ```{r} -->
+<!-- # Count unique destination hospitals for each origin ZIP -->
+<!-- unique_dest_per_zip <- od_flow_data |> -->
+<!--   group_by(origin_id, OBBD_cat) |> -->
+<!--   summarise(unique_destinations = n_distinct(dest_id), -->
+<!--             flows = sum(flows), -->
+<!--             .groups = "drop") -->
+
+<!-- # Pull cluster labels for each origin ZIP (drop duplicates) -->
+<!-- zip_clusters <- od_flow_data |> -->
+<!--   distinct(origin_id, health_vuln_theme_tertile) -->
+
+<!-- # Merge and summarise by cluster -->
+<!-- unique_dest_by_outcomes <- unique_dest_per_zip |> -->
+<!--   left_join(zip_clusters, by = "origin_id") |> -->
+<!--   group_by(health_vuln_theme_tertile) |> -->
+<!--   summarise(mean_unique_dests = sum(unique_destinations)/sum(flows), -->
+<!--             n_zips = n(), .groups = "drop") -->
+<!-- ``` -->
+<!-- ```{r} -->
+<!-- unique_dest_by_outcomes -->
+
+<!-- ``` -->
+<!-- The highest vul visit the most number of unique facilities "0.0012398033" vs "0.0008861784" for lowest. -->
+
+<!-- Hospitals within 100 km of each ZIP , by cluster and hospital category: -->
+<!-- ```{r} -->
+<!-- # Project both to a metric CRS (USA Contiguous Albers) -->
+<!-- zip_proj  <- st_transform(zip_sf_poly, 5070) -->
+<!-- hosp_proj <- st_transform(hospID_sf, 5070) -->
+
+<!-- # Compute ZIP centroids (geometry column becomes points) -->
+<!-- zip_pts <- st_centroid(zip_proj) -->
+
+<!-- hosp_proj <- hosp_proj |> left_join( od_flow_data |> group_by(dest_id) |> summarise(OBBD_cat = first(OBBD_cat)), -->
+<!--                                       by="dest_id") -->
+
+<!-- # Build a proximity list: hospitals within 20 km for each ZIP -->
+<!-- prox_list_0 <- st_is_within_distance(zip_pts, hosp_proj |> filter(OBBD_cat == "0. No OB Dep or Beds"), dist = 50000) -->
+<!-- prox_list_1 <- st_is_within_distance(zip_pts, hosp_proj |> filter(OBBD_cat == "1. OB Dep but No Beds"), dist = 50000) -->
+<!-- prox_list_2 <- st_is_within_distance(zip_pts, hosp_proj |> filter(OBBD_cat == "2. Below Median OB Beds"), dist = 50000) -->
+<!-- prox_list_3 <- st_is_within_distance(zip_pts, hosp_proj |> filter(OBBD_cat == "3. Median to Q3 OB Beds"), dist = 50000) -->
+<!-- prox_list_4 <- st_is_within_distance(zip_pts, hosp_proj |> filter(OBBD_cat == "4. Q3 and above OB Beds"), dist = 50000) -->
+
+<!-- # Count hospitals within 100 km for each ZIP -->
+<!-- zip_pts$hosp_within_100km_0 <- lengths(prox_list_0) -->
+<!-- zip_pts$hosp_within_100km_1 <- lengths(prox_list_1) -->
+<!-- zip_pts$hosp_within_100km_2 <- lengths(prox_list_2) -->
+<!-- zip_pts$hosp_within_100km_3 <- lengths(prox_list_3) -->
+<!-- zip_pts$hosp_within_100km_4 <- lengths(prox_list_4) -->
+
+<!-- # Bring cluster labels onto ZIP sf (join on ZIP code) -->
+<!-- zip_pts <- zip_pts |> -->
+<!--   left_join(zip_clusters, by = "origin_id") -->
+
+<!-- zip_pts <- zip_pts |> pivot_longer( -->
+<!--     cols = c(hosp_within_100km_0, hosp_within_100km_1, hosp_within_100km_2, hosp_within_100km_3, hosp_within_100km_4), -->
+<!--     names_to = "hops_TYPE_within_100km", -->
+<!--     values_to = "hosp_within_100km" -->
+<!--   )  -->
+
+<!-- # Summaries by cluster -->
+<!-- hosp20_by_outcomes <- zip_pts |> -->
+<!--   st_drop_geometry() |> -->
+<!--   group_by(health_vuln_theme_tertile, hops_TYPE_within_100km) |> -->
+<!--   summarise(mean_hosp_100km = mean(hosp_within_100km, na.rm = TRUE), -->
+<!--             median_hosp_100km = median(hosp_within_100km, na.rm = TRUE), -->
+<!--             n_zips = n(), .groups = "drop") -->
+<!-- ``` -->
+<!-- ```{r} -->
+<!-- hosp20_by_outcomes -->
+<!-- ``` -->
+
+<!-- We know low health needs (richer) visit FEWER unique destinations--these are likely larger/better hospitals. In fact we can see above, ... -->
+
+<!-- More simply, what is the proportion of flows from each cluster that go to big hospitals. -->
+<!-- ```{r} -->
+<!-- # ---- 1) Compute proportion of flows to Q3+ hospitals per origin ZIP ---- -->
+<!-- prop_q3plus <- od_flow_data |> -->
+<!--   group_by(origin_id) |> -->
+<!--   summarise( -->
+<!--     total_flows = sum(flows, na.rm = TRUE), -->
+<!--     #flows_q3plus = sum(flows[OBBD_cat %in% c("0. No OB Dep or Beds")], na.rm = TRUE), -->
+<!--     flows_q3plus = sum(flows[OBBD_cat %in% c("3. Median to Q3 OB Beds", "4. Q3 and above OB Beds")], na.rm = TRUE), -->
+<!--     prop_q3plus = flows_q3plus / total_flows, -->
+<!--     .groups = "drop" -->
+<!--   ) -->
+
+<!-- # ---- 2) Merge cluster info ---- -->
+<!-- zip_clusters <- od_flow_data |> -->
+<!--   distinct(origin_id, health_vuln_theme_tertile) -->
+
+<!-- prop_q3plus <- prop_q3plus |> -->
+<!--   left_join(zip_clusters, by = "origin_id") -->
+
+<!-- # ---- 3) Summarize by clusters ---- -->
+<!-- prop_summary_outcomes <- prop_q3plus |> -->
+<!--   group_by(health_vuln_theme_tertile) |> -->
+<!--   summarise( -->
+<!--     n_zips = n(), -->
+<!--     mean_prop_q3plus = mean(prop_q3plus, na.rm = TRUE), -->
+<!--     median_prop_q3plus = median(prop_q3plus, na.rm = TRUE), -->
+<!--     .groups = "drop" -->
+<!--   ) -->
+
+<!-- prop_summary_outcomes |> glimpse() -->
+<!-- ``` -->
+
+<!-- unweighted, vs weighted! Big difference.. -->
+<!-- ```{r} -->
+<!-- od_flow_data |> -->
+<!--   group_by(OBBD_cat) |> -->
+<!--   summarise(weighted_distance = sum(distance * flows) / sum(flows)) -->
+
+<!-- od_flow_data |> -->
+<!--   group_by(OBBD_cat) |> -->
+<!--   summarise(distance = mean(distance)) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- od_flow_data |> -->
+<!--   group_by(OBBD_cat,health_vuln_theme_tertile) |> -->
+<!--   summarise(weighted_distance = sum(distance * flows) / sum(flows)) -->
+<!-- ``` -->
+

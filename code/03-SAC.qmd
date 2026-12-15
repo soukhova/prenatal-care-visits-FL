@@ -1,0 +1,962 @@
+---
+title: "03-SAC"
+format: html
+---
+
+This notebook examines spatial autocorrelation in prenatal care visitation flows and the residuals of the final negative binomial
+regression model estimated in `02-modelling.qmd`.
+
+Spatial autocorrelation is first assessed separately for destination-aggregated inflows and origin-aggregated outflows using
+Moran's I under alternative spatial neighbourhood specifications.
+
+The analysis then evaluates spatial autocorrelation in the OD flows and model residuals using a joint OD spatial weights structure, with sensitivity analyses preformed across different distance-band specifications and along with permutation-based significance tests.
+
+# Libraries
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(sf)
+library(spdep)
+library(ggplot2)
+library(here)
+```
+
+# Loading data
+```{r}
+# Final regression model
+m_full_wInts <- readRDS(
+  here("data-raw/m_full_wInts.rds"))
+
+# Exact input dataset used for regression
+od_flow_data <- readRDS(
+  here("data-raw/m_full_wInts_datainput.rds"))
+
+# ZIP polygons
+zip_sf_poly <- st_read(
+  here("data-raw/zips_fl_zcta"),
+  quiet = TRUE) |>
+  rename(origin_id = ZIP_CODE)
+
+# Hospital locations
+hospID_sf <- read.csv(
+  here("data-raw/hospID_coordinates.csv")) |>
+  rename(dest_id = FACILITY_CODE) |>
+  mutate(dest_id = as.character(dest_id)) |> 
+  st_as_sf(
+    coords = c("Long", "Lat"),
+    crs = 4326)
+```
+
+
+# Cleaning the data, only what is in the final model (Eq 1):
+```{r}
+# Extract model frame
+model_data <- model.frame(m_full_wInts)
+
+# Recover model observations
+model_rows <- as.integer(rownames(model_data))
+
+stopifnot(
+  !anyNA(model_rows),
+  length(model_rows) == nrow(model_data),
+  all(model_rows >= 1),
+  all(model_rows <= nrow(od_flow_data)),
+  !anyDuplicated(model_rows)
+)
+
+od_model <- od_flow_data[model_rows, ]
+
+# Verify model alignment
+stopifnot(
+  nrow(od_model) == nrow(model_data),
+
+  isTRUE(all.equal(
+    od_model$flows,
+    model_data$flows,
+    check.attributes = FALSE
+  )),
+
+  isTRUE(all.equal(
+    od_model$road_net_distance_km,
+    model_data$road_net_distance_km,
+    check.attributes = FALSE
+  ))
+)
+
+# Sample characteristics
+tibble(
+  observations = nrow(od_model),
+  origins = n_distinct(od_model$origin_id),
+  destinations = n_distinct(od_model$dest_id)
+)
+```
+
+# The OD matrix construction
+```{r}
+# Unique origin and destination IDs
+origin_ids <- sort(unique(od_model$origin_id))
+dest_ids <- sort(unique(od_model$dest_id))
+
+n_o <- length(origin_ids)
+n_d <- length(dest_ids)
+
+# Check uniqueness
+stopifnot(
+  nrow(od_model) ==
+    nrow(dplyr::distinct(
+      od_model,
+      origin_id,
+      dest_id
+    ))
+)
+
+# Complete OD index, preserving structural absence as NA
+od_full <- od_model |>
+  select(origin_id, dest_id, flows) |>
+  complete(
+    origin_id = origin_ids,
+    dest_id = dest_ids
+  ) |>
+  arrange(origin_id, dest_id)
+
+# Flow matrix
+Rmat_counts <- matrix(
+  od_full$flows,
+  nrow = n_o,
+  ncol = n_d,
+  byrow = TRUE,
+  dimnames = list(
+    as.character(origin_ids),
+    as.character(dest_ids)
+  )
+)
+
+# Checks
+stopifnot(
+  nrow(od_full) == n_o * n_d,
+  sum(!is.na(Rmat_counts)) == nrow(od_model),
+  isTRUE(all.equal(
+    sum(Rmat_counts, na.rm = TRUE),
+    sum(od_model$flows)
+  ))
+)
+
+dim(Rmat_counts)
+sum(!is.na(Rmat_counts))
+sum(is.na(Rmat_counts))
+```
+
+# The coords:
+```{r}
+# Origins: ZIP polygons
+zip_model <- zip_sf_poly |>
+  filter(origin_id %in% origin_ids) |>
+  st_transform(3086) |>
+  arrange(match(origin_id, origin_ids))
+
+# Destinations: hospitals
+hosp_model <- hospID_sf |>
+  filter(dest_id %in% dest_ids) |>
+  st_transform(3086) |>
+  arrange(match(dest_id, dest_ids))
+
+# Verify exact alignment
+stopifnot(
+  identical(
+    as.character(zip_model$origin_id),
+    rownames(Rmat_counts)
+  ),
+  identical(
+    as.character(hosp_model$dest_id),
+    colnames(Rmat_counts)
+  )
+)
+
+# ZIP centroids
+coords_o <- zip_model |>
+  st_centroid() |>
+  st_coordinates()
+
+# Hospital coordinates
+coords_d <- hosp_model |>
+  st_centroid() |>
+  st_coordinates()
+
+# Checks
+dim(coords_o)
+dim(coords_d)
+
+st_crs(zip_model) #EPSG:3086 
+st_crs(hosp_model)#EPSG:3086 
+```
+
+### (B.1) Dest-agg -- by inflows for each destination?
+```{r}
+# Aggregate prenatal care flows by hospital
+hosp_inflows <- od_model |>
+  group_by(dest_id) |>
+  summarise(total_inflows = sum(flows), .groups = "drop") |>
+  right_join(hosp_model, by = "dest_id") |>
+  st_as_sf()
+
+# KNN and distance-band specifications
+ks <- c(3, 5, 7, 10, 15, 20, 30)
+dmaxs <- c(5000, 10000, 20000, 40000, 80000)
+
+# Helper: Moran's I + neighbourhood diagnostics
+test_dest_sac <- function(nb, specification, distance) {
+
+  lw <- spdep::nb2listw(nb, style = "W", zero.policy = TRUE)
+
+  mt <- spdep::moran.test(
+    hosp_inflows$total_inflows, lw, zero.policy = TRUE)
+
+  mc <- spdep::moran.mc(
+    hosp_inflows$total_inflows, lw,
+    nsim = 999, zero.policy = TRUE)
+
+  tibble(
+    specification = specification,
+    parameter = distance,
+    I = unname(mt$estimate["Moran I statistic"]),
+    p = mt$p.value,
+    permutation_p = mc$p.value,
+    mean_degree = mean(spdep::card(nb)),
+    islands = sum(spdep::card(nb) == 0)
+  )
+}
+
+set.seed(123)
+
+# K-nearest neighbours
+results_dest_knn <- purrr::map_dfr(ks, function(k) {
+  nb <- spdep::knn2nb(
+    spdep::knearneigh(coords_d, k = k))
+  test_dest_sac(nb, "KNN", k)
+})
+
+# Distance bands
+results_dest_dband <- purrr::map_dfr(dmaxs, function(d) {
+  nb <- spdep::dnearneigh(
+    coords_d, d1 = 0, d2 = d, longlat = FALSE)
+  test_dest_sac(nb, "Distance band (km)", d / 1000)
+})
+
+# Combined results
+results_dest <- bind_rows(
+  results_dest_knn,
+  results_dest_dband)
+
+results_dest
+```
+
+SAC in destination-aggregated prenatal care inflows was evaluated using KNN (in this version, k = 3-30) and distance-band neighbourhoods (5-80 km). Moran's I statistics and permutation-based significance tests were calculated across specifications to assess the robustness of spatial clustering in hospital inflow totals.
+
+As can be seen, the statistic is low (close to 0) = no clustering no dispersion. And permutation p and p are always non sig. why? perhaps because hospitals are heterogeneous in their qualities, hypothetically why would neighbouring hospitals attract the same amount of inflow? They wouldn't! Their flow is more related to other qualities, not their spatial nearness / farness. 
+
+## (B.2) Orig-agg -- by outflows for each zip?
+```{r}
+# Aggregate prenatal care flows by ZIP
+zip_outflows <- od_model |>
+  group_by(origin_id) |>
+  summarise(total_outflows = sum(flows), .groups = "drop")
+
+# Attach to ZIP polygons (already aligned with coords_o)
+zip_outflows <- zip_model |>
+  left_join(zip_outflows, by = "origin_id")
+
+# Neighbourhood specifications
+ks <- c(3, 5, 7, 10, 15, 20, 30)
+dmaxs <- c(5000, 10000, 20000, 40000, 80000)
+
+# Helper: Moran's I + permutation test + diagnostics
+test_origin_sac <- function(nb, specification, parameter) {
+
+  lw <- spdep::nb2listw(
+    nb, style = "W", zero.policy = TRUE
+  )
+
+  mt <- spdep::moran.test(
+    zip_outflows$total_outflows,
+    lw, zero.policy = TRUE
+  )
+
+  mc <- spdep::moran.mc(
+    zip_outflows$total_outflows,
+    lw, nsim = 999, zero.policy = TRUE
+  )
+
+  tibble(
+    specification = specification,
+    parameter = parameter,
+    I = unname(mt$estimate["Moran I statistic"]),
+    p = mt$p.value,
+    permutation_p = mc$p.value,
+    mean_degree = mean(spdep::card(nb)),
+    islands = sum(spdep::card(nb) == 0)
+  )
+}
+
+set.seed(123)
+
+# 1. Polygon contiguity: queen and rook
+results_origin_poly <- bind_rows(
+  test_origin_sac(
+    spdep::poly2nb(zip_outflows, queen = TRUE),
+    "Queen", NA_real_
+  ),
+  test_origin_sac(
+    spdep::poly2nb(zip_outflows, queen = FALSE),
+    "Rook", NA_real_
+  )
+)
+
+# 2. K-nearest neighbours: ZIP centroids
+results_origin_knn <- purrr::map_dfr(ks, function(k) {
+
+  nb <- spdep::knn2nb(
+    spdep::knearneigh(coords_o, k = k)
+  )
+
+  test_origin_sac(nb, "KNN", k)
+})
+
+# 3. Distance bands: ZIP centroids
+results_origin_dband <- purrr::map_dfr(dmaxs, function(d) {
+
+  nb <- spdep::dnearneigh(
+    coords_o, d1 = 0, d2 = d, longlat = FALSE
+  )
+
+  test_origin_sac(nb, "Distance band (km)", d / 1000)
+})
+
+# Combine results
+results_origin <- bind_rows(
+  results_origin_poly,
+  results_origin_knn,
+  results_origin_dband
+)
+
+results_origin
+```
+
+
+
+A different story! There is spatial autocorrelation of outflows from zips!(Queen: 0.480548551 . pval = < 2.2e-16, rook: 0.4898715399, pval = p-value < 2.2e-16). Interesting using a distance band, only a statistic as high as ~0.38 can be reached. Why? Because ZIPs are very different sizes. So a fixed range, state wide, seems to preform poorly.
+
+Why is the statistic so high? Perhaps because do often have a similar (enough) proportion of pregnant people going to recieve prenatal healthcare, they also are often of similar population sizes. Hence, the count of flows from zips would be similar to other nearby zips.  
+
+## (B.3) by flows themselves
+
+Next, let's see if there is SAC in the flows themselves. We do this through the construction of a joint OD spatial weights using the Kronecker product of the origin and destination spatial weights matrices. Under this joint-AND specification, two OD flows are considered spatial neighbours only when both their origins and destinations are geographically proximate. Moran's I is then calculated using only the OD pairs in the dataset.
+
+
+#### The Moran's I flow functions
+
+The following functions implement Moran's I using a joint-AND spatial weights structure, defined by the Kronecker product of the origin $W_O$ and destination ($W_D$) spatial weights matrices: $W_{OD} = W_D \otimes W_O$
+
+Rather than explicitly constructing the full OD spatial weights matrix, spatial covariance is calculated through matrix multiplication. The calculation is restricted to observed OD pairs, with unobserved combinations excluded (not treated as zero flows). 
+
+Permutation tests assess statistical significance by randomly redistributing values among observed OD pairs.
+
+```{r}
+# Joint-AND Moran's I for observed OD pairs
+morans_I_flows_joint_and <- function(R, W_o, W_d) {
+
+  stopifnot(
+    is.matrix(R),
+    is.matrix(W_o),
+    is.matrix(W_d),
+    nrow(R) == nrow(W_o),
+    ncol(R) == nrow(W_d),
+    all(diag(W_o) == 0),
+    all(diag(W_d) == 0)
+  )
+
+  # Observed OD pairs
+  observed <- !is.na(R)
+  N <- sum(observed)
+
+  if (N < 2) return(NA_real_)
+
+  # Center observed values
+  Rc <- matrix(0, nrow(R), ncol(R))
+  Rc[observed] <- R[observed] - mean(R[observed])
+
+  den <- sum(Rc^2)
+  if (den == 0) return(NA_real_)
+
+  # Joint-AND spatial covariance
+  num <- sum(Rc * (W_o %*% Rc %*% t(W_d)))
+
+  # Restrict spatial weights to observed OD pairs
+  M <- observed * 1
+
+  S0 <- sum(M * (W_o %*% M %*% t(W_d)))
+  if (S0 == 0) return(NA_real_)
+
+  # Moran's I
+  (N / S0) * (num / den)
+}
+
+
+# Permute observed OD values only
+permute_matrix <- function(R) {
+
+  observed <- !is.na(R)
+
+  Rp <- R
+  Rp[observed] <- sample(R[observed])
+
+  Rp
+}
+
+
+# Permutation test
+morans_I_perm_joint_and <- function(
+  R, W_o, W_d,
+  nsim = 999,
+  seed = NULL
+) {
+
+  if (!is.null(seed)) set.seed(seed)
+
+  I_obs <- morans_I_flows_joint_and(R, W_o, W_d)
+
+  if (!is.finite(I_obs)) {
+    stop("Observed Moran's I is not finite.")
+  }
+
+  Is <- replicate(
+    nsim,
+    morans_I_flows_joint_and(
+      permute_matrix(R), W_o, W_d
+    )
+  )
+
+  # Positive spatial autocorrelation
+  p_positive <- (sum(Is >= I_obs) + 1) / (nsim + 1)
+
+  # Two-sided test centered on permutation expectation
+  null_mean <- mean(Is)
+
+  p_two_sided <- (
+    sum(abs(Is - null_mean) >= abs(I_obs - null_mean)) + 1
+  ) / (nsim + 1)
+
+  list(
+    I = I_obs,
+    p = p_positive,
+    p_two_sided = p_two_sided,
+    I_perm = Is
+  )
+}
+```
+
+##### Validation of the custom Moran's I function
+
+Validating ts behaviour using small synthetic OD matrices with known spatial autocorrelation patterns.
+
+But first, let's detail what the OD spatial weights matrix looks like. 
+
+Suppose we have three residential ZIP codes: A, B, and C. A neighbours B. B neighbours both A and C. C neighbours B. Looks like this:
+$$
+W_O = 
+\begin{bmatrix}
+0 & 1 & 0\\
+0.5 & 0 & 0.5\\
+0 & 1 & 0 
+\end{bmatrix}
+$$
+Now suppose we have two hospitals: H1 and H2. that are spatial neighbours: so H1 with H2, and H2 with H1. 
+$$
+W_D =
+\begin{bmatrix}
+0 & 1\\
+1 & 0
+\end{bmatrix}
+$$
+
+Now, their OD matrix. Flows between the 3 ZIPs and 2 Hospitals. Rows are ZIPs. Columns are hospitals. 
+A --> H1 has flow of 1, A --> H2 has flow of 4, B --> H1 has flow 2, B --> H2 has flow of 8, and so on like this. 
+
+$$
+R =
+\begin{bmatrix}
+1 & 4\\
+2 & 8\\
+6 & 3
+\end{bmatrix}
+$$
+The idea here is that each OD flow is now treated as an observation with its own spatial relationships to other OD flows. There are 6 distinct OD flows.
+
+Within the joint-AND specification ($W_{OD}=W_D\otimes W_O$) the otimes is the Kronecker product, so the resulting matrix is 6 by 6, with each row and column indicating if that OD flow is neighbours with the other OD flow. Rows and columns are in order (A -- H1, B --> H1, C --> H1, A --> H2, B --> H2, C --> H2). So W_OD is now:
+
+$$
+W_{OD}=
+\begin{bmatrix}
+0 & 0 & 0 & 0 & 1 & 0\\
+0 & 0 & 0 & 0.5 & 0 & 0.5\\
+0 & 0 & 0 & 0 & 1 & 0\\
+0 & 1 & 0 & 0 & 0 & 0\\
+0.5 & 0 & 0.5 & 0 & 0 & 0\\
+0 & 1 & 0 & 0 & 0 & 0
+\end{bmatrix}
+$$
+Consdier the first row, representing A --> H1. We can see that the 5th column, representing neighbour B --> H2.  A --> H1 flow is not neighbours with any other flow. Why? Because the requirement is that both the ORIGIN and the DESTATION must be neighbours. We know A and B are neighbours. We know H1 and H2 are neighbours. 
+
+Jumping to row 5, B --> H2, is neighbors with flow A --> H1 and with flow C --> H1. Why? because B is neighours with A and C. And we know H1 and H2 are neighbours. 
+
+```{r}
+# Origin weights: 3 ZIP codes
+W_o_test <- matrix(c(
+  0,   1,   0,
+  0.5, 0,   0.5,
+  0,   1,   0
+), nrow = 3, byrow = TRUE)
+
+# Destination weights: 2 hospitals
+W_d_test <- matrix(c(
+  0, 1,
+  1, 0
+), nrow = 2, byrow = TRUE)
+
+# Synthetic OD flows
+R_test <- matrix(c(
+  1, 4,
+  2, 8,
+  6, 3
+), nrow = 3, byrow = TRUE)
+
+# Calculate Moran's I
+I_custom <- morans_I_flows_joint_and(
+  R_test,
+  W_o_test,
+  W_d_test
+)
+
+I_custom
+```
+
+Result is ~0.08. Not a large statistics, so no clustering or dispersion. Let's to the manual calc, see how it compares:
+```{r}
+# Explicit joint OD weights
+W_OD <- kronecker(W_d_test, W_o_test)
+
+# Vectorize flows
+x <- as.vector(R_test)
+
+# Center observations
+z <- x - mean(x)
+
+# Calculate Moran's I explicitly
+N <- length(x)
+S0 <- sum(W_OD)
+
+I_explicit <- (N / S0) *
+  as.numeric(t(z) %*% W_OD %*% z) /
+  sum(z^2)
+
+# Compare
+c(
+  I_custom = I_custom,
+  I_explicit = I_explicit
+)
+
+# Test equality
+stopifnot(
+  isTRUE(all.equal(I_custom, I_explicit))
+)
+```
+
+The same results. nice. Let's go back to our prenatal care flow dataset!
+
+#### The spatial weights
+```{r}
+# Distance bands (metres)
+# NOTE, i initially tested between 2km and 50km. takes a long time to run. only interesting results happen within 6-10km range anyways. 
+origin_dists <- c(4000, 5000, 6000, 7000, 8000, 9000, 10000, 12000, 13000, 14000, 15000)
+dest_dists   <- c(4000, 5000, 6000, 7000, 8000, 9000, 10000, 12000, 13000, 14000, 15000)
+
+# Spatial weights helper
+make_dband_weights <- function(coords, distance_m) {
+
+  nb <- spdep::dnearneigh(
+    coords,
+    d1 = 0,
+    d2 = distance_m,
+    longlat = FALSE
+  )
+
+  lw <- spdep::nb2listw(
+    nb,
+    style = "W",
+    zero.policy = TRUE
+  )
+
+  list(
+    W = spdep::listw2mat(lw),
+    mean_degree = mean(spdep::card(nb)),
+    islands = sum(spdep::card(nb) == 0)
+  )
+}
+
+# Precompute origin weights
+origin_weights_grid <- lapply(
+  origin_dists,
+  function(d) make_dband_weights(coords_o, d)
+)
+
+names(origin_weights_grid) <- as.character(origin_dists)
+
+# Precompute destination weights
+dest_weights_grid <- lapply(
+  dest_dists,
+  function(d) make_dband_weights(coords_d, d)
+)
+
+names(dest_weights_grid) <- as.character(dest_dists)
+
+stopifnot(
+  sum(!is.na(Rmat_counts)) == nrow(od_model)
+)
+```
+
+#### Flow results
+```{r}
+# Distance-band grid
+results_flow_grid <- tidyr::expand_grid(
+  d_o = origin_dists,
+  d_d = dest_dists
+) |>
+  mutate(
+    I = purrr::map2_dbl(d_o, d_d, function(do, dd) {
+
+      W_o <- origin_weights_grid[[as.character(do)]]$W
+      W_d <- dest_weights_grid[[as.character(dd)]]$W
+
+      morans_I_flows_joint_and(
+        Rmat_counts, W_o, W_d
+      )
+    }),
+
+    mean_deg_o = purrr::map_dbl(
+      d_o,
+      ~ origin_weights_grid[[as.character(.x)]]$mean_degree
+    ),
+
+    islands_o = purrr::map_int(
+      d_o,
+      ~ origin_weights_grid[[as.character(.x)]]$islands
+    ),
+
+    mean_deg_d = purrr::map_dbl(
+      d_d,
+      ~ dest_weights_grid[[as.character(.x)]]$mean_degree
+    ),
+
+    islands_d = purrr::map_int(
+      d_d,
+      ~ dest_weights_grid[[as.character(.x)]]$islands
+    )
+  )
+
+# Inspect results
+results_flow_grid |>
+  arrange(desc(I)) |>
+  print(n = Inf)
+```
+
+Permutations across a few combinations.
+```{r, eval=FALSE}
+# Selected specifications
+selected_bands <- tidyr::expand_grid(
+  d_o = c(6000, 7000, 8000, 9000, 10000),
+  d_d = c(6000, 7000, 8000, 9000, 10000)
+)
+
+# Permutation tests
+results_flow_perm <- purrr::map2_dfr(
+  selected_bands$d_o,
+  selected_bands$d_d,
+  function(do, dd) {
+
+    W_o <- origin_weights_grid[[as.character(do)]]$W
+    W_d <- dest_weights_grid[[as.character(dd)]]$W
+
+    res <- morans_I_perm_joint_and(
+      Rmat_counts,
+      W_o,
+      W_d,
+      nsim = 999,
+      seed = 123
+    )
+
+    tibble(
+      origin_km = do / 1000,
+      destination_km = dd / 1000,
+      I = res$I,
+      p = res$p,
+      p_two_sided = res$p_two_sided,
+      mean_null_I = mean(res$I_perm),
+      sd_null_I = sd(res$I_perm)
+    )
+  }
+)
+
+saveRDS(results_flow_perm, here("data-raw/results_flow_perm.rds"))
+```
+```{r}
+results_flow_perm <- readRDS(here("data-raw/results_flow_perm.rds"))
+results_flow_perm
+```
+
+SAC can be seen in the OD prenatal care flows across all the combos of origin and destination distance bands (4-15 km)... note i tested it for 2-50km earlier, but that's not necessary. only interesting between ~6-10km.
+- In this range, Moran's I was between 0.17~0.22.. 
+- The strongest positive association occurred at 6 km for origins and 8 km for destinations (I = 0.181). At a fixed destination band of 7 km, Moran's I generally decreased as the origin distance threshold increased, suggesting that spatial clustering was more pronounced at relatively local scales. 
+- Permutation tests indicated SS positive SAC across the five selected specifications (p of ~0.001).
+
+##(B.4) by model residual spatial autocorrelation
+
+#### Construct the residual matrix
+```{r}
+# Extract Pearson residuals
+resid_pearson <- residuals(
+  m_full_wInts,
+  type = "pearson"
+)
+
+stopifnot(
+  length(resid_pearson) == nrow(od_model)
+)
+
+# Add residuals to model observations
+od_model$resid_pearson <- as.numeric(resid_pearson)
+
+# Construct residual matrix
+resid_full <- od_model |>
+  select(origin_id, dest_id, resid_pearson) |>
+  complete(
+    origin_id = origin_ids,
+    dest_id = dest_ids
+  ) |>
+  arrange(origin_id, dest_id)
+
+Rmat_resid <- matrix(
+  resid_full$resid_pearson,
+  nrow = n_o,
+  ncol = n_d,
+  byrow = TRUE,
+  dimnames = list(
+    as.character(origin_ids),
+    as.character(dest_ids)
+  )
+)
+
+# Verify same observed OD pairs
+stopifnot(
+  identical(
+    !is.na(Rmat_counts),
+    !is.na(Rmat_resid)
+  )
+)
+
+summary(od_model$resid_pearson)
+```
+
+#### Residual results
+```{r}
+results_resid_grid <- tidyr::expand_grid(
+  d_o = origin_dists,
+  d_d = dest_dists
+) |>
+  mutate(
+    I = purrr::map2_dbl(d_o, d_d, function(do, dd) {
+
+      W_o <- origin_weights_grid[[as.character(do)]]$W
+      W_d <- dest_weights_grid[[as.character(dd)]]$W
+
+      morans_I_flows_joint_and(
+        Rmat_resid, W_o, W_d
+      )
+    })
+  )
+
+results_resid_grid |>
+  arrange(desc(abs(I))) |>
+  print(n = Inf)
+```
+
+Permutation
+```{r, eval=FALSE}
+results_resid_perm <- purrr::map2_dfr(
+  selected_bands$d_o,
+  selected_bands$d_d,
+  function(do, dd) {
+
+    W_o <- origin_weights_grid[[as.character(do)]]$W
+    W_d <- dest_weights_grid[[as.character(dd)]]$W
+
+    res <- morans_I_perm_joint_and(
+      Rmat_resid,
+      W_o,
+      W_d,
+      nsim = 999,
+      seed = 123
+    )
+
+    tibble(
+      origin_km = do / 1000,
+      destination_km = dd / 1000,
+      I = res$I,
+      p = res$p,
+      p_two_sided = res$p_two_sided,
+      mean_null_I = mean(res$I_perm),
+      sd_null_I = sd(res$I_perm)
+    )
+  }
+)
+
+saveRDS(results_resid_perm, here("data-raw/results_resid_perm.rds"))
+```
+```{r}
+results_resid_perm <- readRDS(here("data-raw/results_resid_perm.rds"))
+results_resid_perm
+```
+
+The pearson risduals of the final regression model was assess for SAC sing the same joint-AND spatial weights and observed OD pairs.
+- Residual Moran's I ranged from 0.027~ 0.070 across all the distance-band combinations. For every specification, the absolute magnitude of residual Moran's I was smaller than that observed in the corresponding OD flows. 
+- At the 6 km origin and 8 km destination specification, Moran's I decreased from 0.181 for the observed flows to 0.053 for the model residuals. Although permutation tests did detect SS positive residual spatial autocorrelation across the five selected specifications (p = 0.004; 999 permutations), the substantially smaller statistics suggests that the model accounts for a large part of the spatial structure present in the observed flows, though it did not eliminate it completely. 
+
+
+# EXTRAS
+
+##### Testing edge cases.. to make sure the function works as i expect
+```{r, eval=FALSE}
+#TESTING... to see if I can get non-sig response. I'm trying to set up a classic "null" case. 
+
+## 1) Synthetic coordinates (planar, meters)
+set.seed(42)
+n_o <- 60 # number of origins
+n_d <- 40 # number of destinations
+
+# Regular grids with an offset, purely for geometry
+grid_side_o <- ceiling(sqrt(n_o))
+grid_side_d <- ceiling(sqrt(n_d))
+
+coords_o <- as.matrix(expand.grid(
+  x = seq(0, 100000, length.out = grid_side_o),   # 0..100 km
+  y = seq(0,  80000, length.out = grid_side_o)    # 0..80 km
+))[1:n_o, ]
+
+coords_d <- as.matrix(expand.grid(
+  x = seq(20000, 80000, length.out = grid_side_d), # offset grid
+  y = seq(10000, 90000, length.out = grid_side_d)
+))[1:n_d, ]
+
+## 2) Distance-band neighbors (row-standardized weights)
+band_o <- 15000  # 15 km for origins
+band_d <- 12000  # 12 km for destinations
+
+nb_o <- dnearneigh(coords_o, d1 = 0, d2 = band_o, longlat = FALSE)
+nb_d <- dnearneigh(coords_d, d1 = 0, d2 = band_d, longlat = FALSE)
+
+lw_o <- nb2listw(nb_o, style = "W", zero.policy = TRUE)
+lw_d <- nb2listw(nb_d, style = "W", zero.policy = TRUE)
+
+W_o <- listw2mat(lw_o)
+W_d <- listw2mat(lw_d)
+
+cat("Mean degree (origins):", mean(card(nb_o)),
+    " | Islands:", sum(card(nb_o) == 0), "\n")
+cat("Mean degree (dests):  ", mean(card(nb_d)),
+    " | Islands:", sum(card(nb_d) == 0), "\n")
+
+## ------------------------------------------------------------
+## 3A) Flows: i.i.d. Poisson (space-independent)
+## ------------------------------------------------------------
+lambda <- 2
+Rmat_counts <- matrix(rpois(n_o * n_d, lambda = lambda), nrow = n_o, ncol = n_d)
+
+# Observed Moran's I for flows
+I_obs <- morans_I_flows_joint_and(Rmat_counts, W_o, W_d)
+cat("Observed I (i.i.d. Poisson):", I_obs, "\n") #it is -0.00533, practically 0 so no SAC. 
+
+# Permutation tests — should be non-significant
+out_none <- morans_I_perm_joint_and(Rmat_counts, W_o, W_d, nsim = 999, seed = 123)
+
+print(list(
+  p_none = out_none$p, p_rows = out_rows$p, p_cols = out_cols$p,
+  I_none = out_none$I, I_rows = out_rows$I, I_cols = out_cols$I
+)) #GOOD! We are seeing a similar I statistic, -0.005, and insig (p of 0.6, for all configurations.)
+
+## ------------------------------------------------------------
+## 3B) Flows with fixed margins (still spatially random)
+##     Generate margins with the SAME grand total (rmultinom),
+##     then draw a random contingency table via r2dtable().
+## ------------------------------------------------------------
+set.seed(101)
+Tgrand <- 20000L  # grand total of flows
+
+# Row/col totals sampled from the same grand total => sums match
+row_probs <- runif(n_o); row_probs <- row_probs / sum(row_probs)
+col_probs <- runif(n_d); col_probs <- col_probs / sum(col_probs)
+
+row_totals <- as.integer(rmultinom(1, size = Tgrand, prob = row_probs))
+col_totals <- as.integer(rmultinom(1, size = Tgrand, prob = col_probs))
+
+stopifnot(sum(row_totals) == sum(col_totals), sum(row_totals) == Tgrand)
+
+Rmat_marg <- r2dtable(1, row_totals, col_totals)[[1]]
+
+I_obs_marg <- morans_I_flows_joint_and(Rmat_marg, W_o, W_d)
+cat("Observed I (fixed margins):", I_obs_marg, "\n") #0.0811473 , 
+
+# Under preserve_margins="both", the null matches data generation -> non-significant
+out_both <- morans_I_perm_joint_and(Rmat_marg, W_o, W_d, nsim = 999, seed = 321)
+out_none_m <- morans_I_perm_joint_and(Rmat_marg, W_o, W_d, nsim = 999,preserve_margins = "none", seed = 321)
+
+out_both$p; out_none_m$p
+out_both$I; out_none_m$I
+```
+
+TRIPLE CHECKING OUR FUNCTION. Let's test our logic, that what this function does is identical to the Kronecker's sum. But with a small example:
+```{r, eval=FALSE}
+set.seed(1)
+n_o <- 10; n_d <- 7
+
+# Random coordinates, row-standardized distance-band neighbors
+coords_o <- cbind(runif(n_o, 0, 10000), runif(n_o, 0, 10000))
+coords_d <- cbind(runif(n_d, 0, 10000), runif(n_d, 0, 10000))
+
+nb_o <- spdep::dnearneigh(coords_o, 0, 4000, longlat = FALSE)
+nb_d <- spdep::dnearneigh(coords_d, 0, 4000, longlat = FALSE)
+lw_o <- spdep::nb2listw(nb_o, style="W", zero.policy=TRUE)
+lw_d <- spdep::nb2listw(nb_d, style="W", zero.policy=TRUE)
+W_o  <- spdep::listw2mat(lw_o)
+W_d  <- spdep::listw2mat(lw_d)
+
+# Flows: i.i.d. Poisson; center=TRUE to match classic Moran’s formula
+R <- matrix(rpois(n_o*n_d, 2), nrow=n_o)
+Rc <- R - mean(R)
+
+# ---  joint-AND implementation (numerator & denominator)
+num_joint <- sum(Rc * (W_o %*% Rc %*% W_d))         # trace equivalence
+den_joint <- sum(Rc^2)                     # classic uses sum((R-mean)^2)
+
+I_joint <- num_joint / den_joint  # since S0=N for row-std weights with no islands
+
+# --- Classic Moran’s I on vec(R) with Kronecker W = t(W_d) %x% W_o
+z      <- as.vector(R - mean(R))
+W_kron <- kronecker(t(W_d), W_o)  # row-standardized block weights
+S0     <- sum(W_kron)             # should equal length(z)
+I_classic <- (length(z)/S0) * (as.numeric(t(z) %*% (W_kron %*% z)) / as.numeric(t(z) %*% z))
+
+# Compare
+c(I_joint = I_joint, I_classic = I_classic, diff = I_joint - I_classic)
+
+```
+Yup! I_joint and I_classic look to be the same... Okay our logic (contained in the function) seems to make sense... Let's go with it. 

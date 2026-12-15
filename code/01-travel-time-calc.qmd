@@ -1,0 +1,343 @@
+---
+title: "01-travel-time-calc"
+format: html
+---
+
+This notebook calculates road-network driving times and distances between residential ZIP code centroids and healthcare facilities in Florida using a locally hosted Open Source Routing Machine (OSRM) server (version 5.26.0).
+
+The analysis includes 910 residential ZIP codes and 253 healthcare facilities, resulting in 230,230 OD airs.
+
+Travel times and distances are calculated using the Florida OSM road network and the OSRM driving profile. Calculations are performed in batches of 50 origins x 50 destinations to accommodate OSRM request limits. 
+
+The resulting OD matrix contains driving times (seconds and minutes) and road network distances (meters and kilometers). Save in `data-raw/florida_od_time_distance.rds`.
+
+
+## Prerequisite:
+
+Must set up a local OSRM routing server. This analysis used OSRM version 5.26.0, running locally through Docker, to calculate driving times and distances using the Florida OpenStreetMap road network.
+
+The following setup is required only once per computer. For subsequent analyses, just skip to Step 4.
+
+1. Install Docker  Desktop and ensure that it is running.
+
+2. Download the Florida road network. Open PowerShell and create a directory for the Florida routing data:
+
+```powershell
+New-Item -ItemType Directory -Force -Path "C:\osrm\florida"
+```
+
+Download the Florida OpenStreetMap extract from Geofabrik:
+
+```powershell
+Invoke-WebRequest `
+  -Uri "https://download.geofabrik.de/north-america/us/florida-latest.osm.pbf" `
+  -OutFile "C:\osrm\florida\florida-latest.osm.pbf"
+```
+
+The downloaded `.osm.pbf` file contains the raw road network. It must be preprocessed before OSRM can calculate routes.
+
+3. Preprocess the road network (first-time setup only). 
+
+Run the following commands in PowerShell.
+
+- Extract the routing network:
+```powershell
+docker run --rm -t -v "C:/osrm/florida:/data" osrm/osrm-backend:v5.26.0 osrm-extract -p /opt/car.lua /data/florida-latest.osm.pbf
+```
+- Prepare the network for routing:
+```powershell
+docker run --rm -t -v "C:/osrm/florida:/data" osrm/osrm-backend:v5.26.0 osrm-contract /data/florida-latest.osrm
+```
+
+These steps generate the processed OSRM routing files.
+
+Preprocessing took some time and requires sufficient disk space and memory (the pbf is 600 MB).
+
+
+4. Start the OSRM routing server
+
+Open PowerShell and run:
+
+```powershell
+docker run --rm -it -p 5000:5000 -v "C:/osrm/florida:/data" osrm/osrm-backend:v5.26.0 osrm-routed --algorithm ch /data/florida-latest.osrm
+```
+
+This starts the local OSRM server at: `http://localhost:5000`
+
+Keep the PowerShell window open while running the notebook.
+
+If an OSRM container is already running on port 5000, do not start another one.
+
+5. Verify the server
+
+In a separate PowerShell window, run:
+
+```powershell
+Invoke-RestMethod "http://localhost:5000/route/v1/driving/-80.1918,25.7617;-80.1373,26.1224?overview=false"
+```
+
+A successful response should contain:
+
+`code = Ok`
+
+Once the server is running, execute the following R code chunks in this notebook.
+
+## Methodological notes to remember 
+
+- Origins represent residential ZIP code centroids.
+- Destinations represent healthcare facility point locations.
+- Coordinates use WGS84 longitude and latitude (EPSG:4326).
+- Travel times are modeled driving times based on the OSM road network -- they do not account for real-time traffic or congestion.
+- Routes that cannot be calculated are retained as missing values.
+- The routing server uses OSRM 5.26.0 with the Contraction Hierarchies (CH) algorithm.
+
+# 1. Set up
+## Libraries
+```{r}
+# Packages
+library(dplyr)
+library(here)
+library(purrr)
+library(httr)
+library(jsonlite)
+library(tibble)
+```
+
+## Downloading the road network
+(saved it in some C:/ folder... running this from there! As it's a large file ~603 MB
+```{r, eval=FALSE}
+dir.create("C:/osrm/florida", showWarnings = FALSE, recursive = TRUE)
+dest_pbf <- "C:/osrm/florida/florida-latest.osm.pbf"
+
+download.file(
+  "https://download.geofabrik.de/north-america/us/florida-latest.osm.pbf",
+  destfile = dest_pbf,
+  mode = "wb"
+)
+```
+
+
+# 2. Prepare origins and destinations
+```{r}
+# Load input data
+zip_od_vars <- read.csv(
+  here("data-raw/final_data_11_7_2025.csv"),
+  colClasses = c(
+    MOTHER_RES_ZIP = "character",
+    FACILITY_CODE = "character"
+  )
+)
+
+# Residential ZIP code centroids
+origins <- zip_od_vars |>
+  distinct(MOTHER_RES_ZIP, ZIP_LONG, ZIP_LAT) |>
+  transmute(
+    origin_id = MOTHER_RES_ZIP,
+    lon = ZIP_LONG,
+    lat = ZIP_LAT
+  )
+
+# Healthcare facility locations
+destinations <- zip_od_vars |>
+  distinct(FACILITY_CODE, Long, Lat) |>
+  transmute(
+    dest_id = FACILITY_CODE,
+    lon = Long,
+    lat = Lat
+  )
+```
+
+# 3. Create function to batch OSMR requests
+
+As we have 253 facilities and 910 possible ZIPs, this will result in 910*253 = 230230 individual OD pairs and travel times/distances. This is too many individual requests to make in one call. so we have to batch it. Let's do only 50 requests at a time, and loop.
+
+```{r}
+# Bactch size
+batch_size <- 50
+
+# Create output directory
+output_dir <- here::here("data-raw/osrm_batches")
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Create batches
+origin_batches <- split(
+  seq_len(nrow(origins)),
+  ceiling(seq_len(nrow(origins)) / batch_size)
+)
+
+destination_batches <- split(
+  seq_len(nrow(destinations)),
+  ceiling(seq_len(nrow(destinations)) / batch_size)
+)
+```
+
+
+```{r}
+# Function to request OSRM matrix
+
+get_osrm_batch <- function(src, dst) {
+
+  combined <- bind_rows(
+    src |> select(lon, lat),
+    dst |> select(lon, lat)
+  )
+
+  coords <- combined |>
+    mutate(
+      pair = sprintf("%.6f,%.6f", lon, lat)
+    ) |>
+    pull(pair) |>
+    paste(collapse = ";")
+
+  n_src <- nrow(src)
+  n_dst <- nrow(dst)
+
+  sources_idx <- paste(
+    0:(n_src - 1),
+    collapse = ";"
+  )
+
+  destinations_idx <- paste(
+    n_src:(n_src + n_dst - 1),
+    collapse = ";"
+  )
+
+  url <- paste0(
+    "http://127.0.0.1:5000/table/v1/driving/",
+    coords,
+    "?sources=", sources_idx,
+    "&destinations=", destinations_idx,
+    "&annotations=duration,distance"
+  )
+
+  response <- httr::GET(
+    url,
+    httr::timeout(120)
+  )
+
+  httr::stop_for_status(response)
+
+  result <- jsonlite::fromJSON(
+    httr::content(
+      response,
+      "text",
+      encoding = "UTF-8"
+    )
+  )
+
+  if (!identical(result$code, "Ok")) {
+    stop(
+      "OSRM error: ",
+      result$code,
+      " ",
+      result$message
+    )
+  }
+
+  # Convert matrices to long format
+  grid <- expand.grid(
+    origin_index = seq_len(n_src),
+    destination_index = seq_len(n_dst)
+  )
+
+  grid |>
+    as_tibble() |>
+    mutate(
+      origin_id = src$origin_id[origin_index],
+      dest_id = dst$dest_id[destination_index],
+      duration_sec = as.vector(result$durations),
+      distance_m = as.vector(result$distances),
+      travel_time_min = duration_sec / 60,
+      distance_km = distance_m / 1000
+    ) |>
+    select(
+      origin_id,
+      dest_id,
+      duration_sec,
+      travel_time_min,
+      distance_m,
+      distance_km
+    )
+}
+```
+
+# 4. Request travel times and distances from OSMR via batches
+```{r}
+# Do this in a for loop, processing each 50*50 batch of OD pairs (2500 rows each), saving each batch in the osrm_batches folder.
+for (i in seq_along(origin_batches)) {
+
+  for (j in seq_along(destination_batches)) {
+
+    file_out <- file.path(
+      output_dir,
+      sprintf("batch_%03d_%03d.rds", i, j)
+    )
+
+    # Skip completed batches
+    if (file.exists(file_out)) {
+      message("Skipping completed batch: ", i, "-", j)
+      next
+    }
+
+    message("Processing batch: ", i, "-", j)
+
+    src <- origins[origin_batches[[i]], ]
+    dst <- destinations[destination_batches[[j]], ]
+
+    batch_result <- get_osrm_batch(src, dst)
+
+    saveRDS(batch_result, file_out)
+
+    message(
+      "Saved ",
+      nrow(batch_result),
+      " routes"
+    )
+  }
+}
+```
+
+Read all batch files, bind them all together, and save as "florida_od_time_distance". rds
+```{r}
+
+batch_files <- list.files(
+  output_dir,
+  pattern = "^batch_[0-9]{3}_[0-9]{3}\\.rds$",
+  full.names = TRUE
+)
+
+florida_od_time_distance <- purrr::map_dfr(
+  batch_files,
+  readRDS
+)
+```
+
+Checks:
+```{r}
+# Verify number of rows
+nrow(florida_od_time_distance)
+
+# Verify unique ZIP codes
+n_distinct(florida_od_time_distance$origin_id)
+
+# Verify unique facilities
+n_distinct(florida_od_time_distance$dest_id)
+
+# Check missing values
+sum(is.na(florida_od_time_distance$duration_sec))
+
+# Check duplicates
+florida_od_time_distance |>
+  count(origin_id, dest_id) |>
+  filter(n > 1)
+```
+
+Save:
+```{r}
+saveRDS(florida_od_time_distance, here::here("data-raw/florida_od_time_distance.rds"))
+```
