@@ -69,7 +69,7 @@ zip_sf_points <- zip_od_vars |>
   na.omit()
 
 #The polygon zip sf
-zip_sf_poly <- st_read(here("data/zips_fl_zcta"))
+zip_sf_poly <- st_read(here("data-raw/zips_fl_zcta"))
 
 #make a cat variable for urbanicity (from https://heal.nih.gov/files/CDEs/2023-07/ruca-codes-crf.docx)
 zip_od_vars <- zip_od_vars |>
@@ -1197,20 +1197,14 @@ quantile(
 
 table(model_data$Hospital_Rural)
 table(model_data$OBBD_cat_collapsed)
-table(model_data$Hospital)
+table(model_data$Rural)
 table(model_data$health_vuln_theme_tertile)
-
-quantile(
-  model_data$pop_density_km2,
-  probs = c(0, 0.25, 0.50, 0.75, 1),
-  na.rm = TRUE
-)
 
 quantile(
   model_data$cb_density,
   probs = c(0, 0.25, 0.50, 0.75, 1),
   na.rm = TRUE
-) |> round(1)
+) |> round(2)
 
 quantile(
   model_data$pct_uninsured_cb,
@@ -1236,6 +1230,11 @@ quantile(
   na.rm = TRUE
 ) |> round(1)
 ```
+## (Table 2)
+```{r}
+summary(m_full_wInts)
+```
+
 
 ## Some supplemental tests.. with # of cb_women. 
 ```{r}
@@ -1546,11 +1545,11 @@ pred_cap <- predictions(
       OBBD_cat_collapsed,
       "No dep or beds" = "1 None/DepNoBeds",
       "< Median" = "2 Below Median Beds",
-      "Median-Q3" = "3. Median to Q3 OB Beds OB Beds",
+      "Median-Q3" = "3 Median to Q3",
       "Q3+" = "4 Q3 and above"
     )
   )
-
+  
 plot_cap <- ggplot(
   pred_cap,
   aes(x = road_net_distance_km, y = estimate,
